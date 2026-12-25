@@ -1,8 +1,8 @@
-use crate::desktop::PANDA_MAIN_MARKER;
+use crate::desktop::{sanitize_filename, PANDA_MAIN_MARKER};
 use crate::model::{AppItem, InstallStatus, InstallerKind};
 use chrono::Local;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -74,9 +74,15 @@ pub fn start_install_queue(
             );
 
             let result = match item.kind {
-                InstallerKind::ZipPortable => {
-                    install_zip(&item, &install_dir, create_shortcut_for_zip, &tx, &log_path)
-                }
+                InstallerKind::ZipPortable => install_zip(
+                    &item,
+                    &install_dir,
+                    create_shortcut_for_zip,
+                    &skip_flag,
+                    &stop_flag,
+                    &tx,
+                    &log_path,
+                ),
                 InstallerKind::Msi => install_msi(
                     &item,
                     &install_dir,
@@ -222,16 +228,12 @@ fn install_exe(
     if apply_install_dir && !install_dir.trim().is_empty() && !item.silent_args.trim().is_empty() {
         let target = PathBuf::from(install_dir.trim()).join(&item.name);
         match item.kind {
-            InstallerKind::InnoSetup => {
-                if !upper_args.contains("/DIR=") {
-                    extra_args.push(format!("/DIR={}", target.display()));
-                }
+            InstallerKind::InnoSetup if !upper_args.contains("/DIR=") => {
+                extra_args.push(format!("/DIR={}", target.display()));
             }
-            InstallerKind::Nsis => {
+            InstallerKind::Nsis if !upper_args.contains("/D=") => {
                 // NSIS 规定 /D= 必须在命令行最后，且不能带引号
-                if !upper_args.contains("/D=") {
-                    nsis_dir_raw = Some(format!("/D={}", target.display()));
-                }
+                nsis_dir_raw = Some(format!("/D={}", target.display()));
             }
             _ => {}
         }
@@ -355,10 +357,13 @@ fn install_zip(
     item: &AppItem,
     portable_dir: &str,
     create_shortcut: bool,
+    skip_flag: &Arc<AtomicBool>,
+    stop_flag: &Arc<AtomicBool>,
     tx: &Sender<WorkerEvent>,
     log_path: &Path,
 ) -> InstallOutcome {
-    let target_dir = PathBuf::from(portable_dir).join(&item.name);
+    let safe_folder = sanitize_filename(&item.name);
+    let target_dir = PathBuf::from(portable_dir).join(&safe_folder);
     if let Err(e) = fs::create_dir_all(&target_dir) {
         return InstallOutcome::Failed(format!("无法创建解压目录 {}: {}", target_dir.display(), e));
     }
@@ -380,8 +385,12 @@ fn install_zip(
     };
 
     let mut exe_candidates: Vec<PathBuf> = Vec::new();
+    let mut copy_buf = vec![0u8; 256 * 1024];
 
     for i in 0..archive.len() {
+        if skip_flag.load(Ordering::SeqCst) || stop_flag.load(Ordering::SeqCst) {
+            return InstallOutcome::Skipped;
+        }
         let mut entry = match archive.by_index(i) {
             Ok(e) => e,
             Err(e) => return InstallOutcome::Failed(format!("读取压缩项失败: {}", e)),
@@ -402,8 +411,19 @@ fn install_zip(
                 Ok(f) => f,
                 Err(e) => return InstallOutcome::Failed(format!("写入文件失败: {}", e)),
             };
-            if let Err(e) = io::copy(&mut entry, &mut out_file) {
-                return InstallOutcome::Failed(format!("解压文件失败: {}", e));
+            loop {
+                if skip_flag.load(Ordering::SeqCst) || stop_flag.load(Ordering::SeqCst) {
+                    return InstallOutcome::Skipped;
+                }
+                match entry.read(&mut copy_buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if let Err(e) = out_file.write_all(&copy_buf[..n]) {
+                            return InstallOutcome::Failed(format!("解压文件失败: {}", e));
+                        }
+                    }
+                    Err(e) => return InstallOutcome::Failed(format!("解压读取失败: {}", e)),
+                }
             }
             if out_path
                 .extension()

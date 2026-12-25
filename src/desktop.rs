@@ -441,10 +441,14 @@ pub fn start_extract_queue(
 
             let out_name = item.output_filename();
             let dest_path = dest_dir.join(&out_name);
+            // 原子写入保护：先写入 .part 临时文件，全部完成后再重命名，防止中断留下损坏包
+            let part_path = dest_dir.join(format!("{}.part", out_name));
+            let _ = fs::remove_file(&part_path);
 
             let res = match &item.kind {
                 DesktopSourceKind::InstallerFile { .. } => extract_installer_file(
                     &item.source_path,
+                    &part_path,
                     &dest_path,
                     item.size_bytes,
                     move_installers,
@@ -458,12 +462,21 @@ pub fn start_extract_queue(
                     app_dir,
                     main_exe_rel,
                     item.size_bytes,
-                    &dest_path,
+                    &part_path,
                     &stop_flag,
                     &tx,
-                ),
+                )
+                .and_then(|()| {
+                    let _ = fs::remove_file(&dest_path);
+                    fs::rename(&part_path, &dest_path)
+                        .map_err(|e| format!("完成重命名失败: {}", e))
+                }),
                 DesktopSourceKind::ShortcutSingleExe => {
-                    pack_single_exe_to_zip(&item.source_path, &dest_path, &tx)
+                    pack_single_exe_to_zip(&item.source_path, &part_path, &tx).and_then(|()| {
+                        let _ = fs::remove_file(&dest_path);
+                        fs::rename(&part_path, &dest_path)
+                            .map_err(|e| format!("完成重命名失败: {}", e))
+                    })
                 }
             };
 
@@ -478,7 +491,7 @@ pub fn start_extract_queue(
                 }
                 Err(e) if e == "__STOPPED__" => {
                     skipped += 1;
-                    let _ = fs::remove_file(&dest_path);
+                    let _ = fs::remove_file(&part_path);
                     send_log(&tx, format!("[{}] 已取消提取", item.name));
                     let _ = tx.send(ExtractEvent::Status {
                         id: item.id,
@@ -487,7 +500,7 @@ pub fn start_extract_queue(
                 }
                 Err(e) => {
                     failed += 1;
-                    let _ = fs::remove_file(&dest_path);
+                    let _ = fs::remove_file(&part_path);
                     send_log(&tx, format!("[{}] 提取失败: {}", item.name, e));
                     let _ = tx.send(ExtractEvent::Status {
                         id: item.id,
@@ -516,13 +529,14 @@ pub fn start_extract_queue(
 
 fn extract_installer_file(
     src: &Path,
-    dest: &Path,
+    part_dest: &Path,
+    final_dest: &Path,
     total_bytes: u64,
     move_file: bool,
     stop_flag: &Arc<AtomicBool>,
     tx: &Sender<ExtractEvent>,
 ) -> Result<(), String> {
-    if src == dest {
+    if src == final_dest {
         return Ok(());
     }
     let fname = src
@@ -533,17 +547,20 @@ fn extract_installer_file(
     let verb = if move_file { "移动" } else { "复制" };
     send_log(tx, format!("正在{}原安装包: {}", verb, fname));
 
-    if move_file && fs::rename(src, dest).is_ok() {
-        let _ = tx.send(ExtractEvent::Progress {
-            item_frac: 1.0,
-            detail: format!("已移动 {}", fname),
-        });
-        return Ok(());
+    if move_file {
+        let _ = fs::remove_file(final_dest);
+        if fs::rename(src, final_dest).is_ok() {
+            let _ = tx.send(ExtractEvent::Progress {
+                item_frac: 1.0,
+                detail: format!("已移动 {}", fname),
+            });
+            return Ok(());
+        }
     }
 
-    // 分块 1MB 复制：支持实时进度条与随时取消
+    // 分块 1MB 写入 .part 临时文件：支持实时进度条、随时取消与原子替换
     let mut reader = File::open(src).map_err(|e| format!("打开源文件失败: {}", e))?;
-    let mut writer = File::create(dest).map_err(|e| format!("创建目标文件失败: {}", e))?;
+    let mut writer = File::create(part_dest).map_err(|e| format!("创建临时文件失败: {}", e))?;
     let mut buf = vec![0u8; 1024 * 1024];
     let mut copied = 0u64;
     let total = total_bytes.max(1);
@@ -580,8 +597,14 @@ fn extract_installer_file(
         }
     }
 
+    writer
+        .flush()
+        .map_err(|e| format!("刷盘写入失败: {}", e))?;
     drop(writer);
     drop(reader);
+
+    let _ = fs::remove_file(final_dest);
+    fs::rename(part_dest, final_dest).map_err(|e| format!("原子落盘重命名失败: {}", e))?;
 
     if move_file {
         fs::remove_file(src).map_err(|e| format!("已复制到软件包，但删除原文件失败: {}", e))?;

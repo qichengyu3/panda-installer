@@ -63,7 +63,9 @@ pub fn save_config(
             .collect(),
     };
     let text = toml::to_string_pretty(&cfg).map_err(|e| format!("序列化配置失败: {}", e))?;
-    fs::write(config_path, text).map_err(|e| format!("写入配置文件失败: {}", e))?;
+    let tmp_path = config_path.with_extension("toml.tmp");
+    fs::write(&tmp_path, text).map_err(|e| format!("写入临时配置文件失败: {}", e))?;
+    fs::rename(&tmp_path, config_path).map_err(|e| format!("替换配置文件失败: {}", e))?;
     Ok(())
 }
 
@@ -76,17 +78,14 @@ pub fn scan_packages_dir(packages_dir: &Path, saved: &SavedConfig, install_dir: 
 
     let installed_names = collect_installed_app_keywords(install_dir);
 
-    let mut items = Vec::new();
-    collect_dir(
-        packages_dir,
-        packages_dir,
-        "默认",
-        &saved_map,
+    let ctx = ScanContext {
+        root: packages_dir,
+        saved_map: &saved_map,
         install_dir,
-        &installed_names,
-        &mut items,
-        0,
-    );
+        installed_keywords: &installed_names,
+    };
+    let mut items = Vec::new();
+    collect_dir(&ctx, packages_dir, "默认", &mut items, 0);
 
     // 为文件名里尚未带版本号的软件包补充检测 PE 版本元数据（一次性批量查询，毫秒级）
     enrich_package_versions(&mut items, install_dir);
@@ -241,13 +240,17 @@ fn find_shallow_exe(dir: &Path) -> Option<PathBuf> {
     fallback
 }
 
+struct ScanContext<'a> {
+    root: &'a Path,
+    saved_map: &'a HashMap<String, &'a SavedAppEntry>,
+    install_dir: &'a str,
+    installed_keywords: &'a [String],
+}
+
 fn collect_dir(
-    root: &Path,
+    ctx: &ScanContext<'_>,
     current: &Path,
     category: &str,
-    saved_map: &HashMap<String, &SavedAppEntry>,
-    install_dir: &str,
-    installed_keywords: &[String],
     out: &mut Vec<AppItem>,
     depth: usize,
 ) {
@@ -268,16 +271,7 @@ fn collect_dir(
                 } else {
                     category.to_string()
                 };
-                collect_dir(
-                    root,
-                    &path,
-                    &sub_cat,
-                    saved_map,
-                    install_dir,
-                    installed_keywords,
-                    out,
-                    depth + 1,
-                );
+                collect_dir(ctx, &path, &sub_cat, out, depth + 1);
             }
             continue;
         }
@@ -291,7 +285,7 @@ fn collect_dir(
         }
 
         let rel_path = path
-            .strip_prefix(root)
+            .strip_prefix(ctx.root)
             .unwrap_or(&path)
             .to_string_lossy()
             .replace('\\', "/");
@@ -305,7 +299,8 @@ fn collect_dir(
             .unwrap_or("未知软件")
             .to_string();
 
-        let (name, silent_args, saved_selected) = if let Some(saved) = saved_map.get(&rel_path) {
+        let (name, silent_args, saved_selected) = if let Some(saved) = ctx.saved_map.get(&rel_path)
+        {
             (
                 saved.name.clone(),
                 saved.silent_args.clone(),
@@ -315,7 +310,8 @@ fn collect_dir(
             (default_name, kind.default_silent_args().to_string(), None)
         };
 
-        let installed_locally = is_app_installed_locally(&name, install_dir, installed_keywords);
+        let installed_locally =
+            is_app_installed_locally(&name, ctx.install_dir, ctx.installed_keywords);
         // 新扫描到的软件：如果本机已经装过，默认取消勾选防止重复装
         let selected = saved_selected.unwrap_or(!installed_locally);
 
@@ -533,8 +529,10 @@ mod win32_native {
                     {
                         let u16_len = (byte_len as usize) / 2;
                         let wide: Vec<u16> = data_buf[..u16_len * 2]
-                            .chunks_exact(2)
-                            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .map(|c| u16::from_le_bytes(*c))
                             .take_while(|&ch| ch != 0)
                             .collect();
                         let s = String::from_utf16_lossy(&wide);
@@ -664,24 +662,25 @@ fn detect_installer_kind(path: &Path, ext_lower: &str) -> InstallerKind {
         _ => {}
     }
 
-    // 读取前 512KB 和后 256KB 进行特征匹配，兼顾速度与准确率
+    // 预分配单次 384KB 采样缓冲（前 256KB + 后 128KB），减少磁盘 I/O 与堆重分配
+    const HEAD_CAP: usize = 256 * 1024;
+    const TAIL_CAP: usize = 128 * 1024;
     let Ok(mut file) = File::open(path) else {
         return InstallerKind::ExeGeneric;
     };
 
-    let mut sample = Vec::new();
-    let mut head = vec![0u8; 512 * 1024];
-    if let Ok(n) = file.read(&mut head) {
-        sample.extend_from_slice(&head[..n]);
+    let mut sample = Vec::with_capacity(HEAD_CAP + TAIL_CAP);
+    let mut chunk = vec![0u8; HEAD_CAP];
+    if let Ok(n) = file.read(&mut chunk) {
+        sample.extend_from_slice(&chunk[..n]);
     }
 
     if let Ok(len) = file.metadata().map(|m| m.len()) {
-        if len > 512 * 1024 {
-            let tail_size = (256 * 1024).min(len - 512 * 1024);
+        if len > HEAD_CAP as u64 {
+            let tail_size = (TAIL_CAP as u64).min(len - HEAD_CAP as u64) as usize;
             if file.seek(SeekFrom::End(-(tail_size as i64))).is_ok() {
-                let mut tail = vec![0u8; tail_size as usize];
-                if let Ok(n) = file.read(&mut tail) {
-                    sample.extend_from_slice(&tail[..n]);
+                if let Ok(n) = file.read(&mut chunk[..tail_size]) {
+                    sample.extend_from_slice(&chunk[..n]);
                 }
             }
         }

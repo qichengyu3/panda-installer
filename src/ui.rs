@@ -10,12 +10,15 @@ use crate::scanner::{
     resolve_default_packages_dir, save_config, scan_packages_dir,
 };
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
+use std::time::{Duration, Instant};
+
+const MAX_LOGS: usize = 500;
 
 // Gemini 极光 + 超透玻璃融背景色板（premultiplied alpha，轻雾感不突兀）
 const GEMINI_TOPBAR: Color32 = Color32::from_rgba_premultiplied(16, 17, 24, 92); // 36% 顶部轻透玻璃导航
@@ -59,7 +62,8 @@ pub struct InstallerApp {
     apply_install_dir: bool,
     create_shortcut_for_zip: bool,
     items: Vec<AppItem>,
-    pkg_scan_rx: Option<Receiver<Vec<AppItem>>>,
+    pkg_scan_gen: u64,
+    pkg_scan_rx: Option<Receiver<(u64, Vec<AppItem>)>>,
     search_query: String,
     selected_category: String,
     worker: Option<InstallHandle>,
@@ -69,7 +73,8 @@ pub struct InstallerApp {
     // 桌面扫描提取状态
     desktop_items: Vec<DesktopCandidate>,
     desktop_scanned_once: bool,
-    desktop_scan_rx: Option<Receiver<Vec<DesktopCandidate>>>,
+    desktop_scan_gen: u64,
+    desktop_scan_rx: Option<Receiver<(u64, Vec<DesktopCandidate>)>>,
     scan_include_installers: bool,
     scan_include_shortcuts: bool,
     scan_include_downloads: bool,
@@ -86,15 +91,17 @@ pub struct InstallerApp {
     // 共用状态
     window_title: String,
     window_state_path: PathBuf,
+    cached_hwnd: Option<isize>,
     titlebar_applied: bool,
     pending_restore_pos: Option<(i32, i32)>,
     last_phys_pos: Option<(i32, i32)>,
     last_logical_size: Option<[f32; 2]>,
     preferred_logical_size: [f32; 2],
-    last_window_dpi: Option<u32>,
+    last_native_ppp: Option<f32>,
+    dpi_changed_at: Option<Instant>,
     pending_dpi_refit: bool,
     ui_zoom: f32,
-    logs: Vec<String>,
+    logs: VecDeque<String>,
     toast_msg: Option<String>,
     show_logs: bool,
 }
@@ -125,6 +132,7 @@ impl InstallerApp {
             apply_install_dir: saved.apply_install_dir,
             create_shortcut_for_zip: saved.create_desktop_shortcut_for_zip,
             items: Vec::new(),
+            pkg_scan_gen: 0,
             pkg_scan_rx: None,
             search_query: String::new(),
             selected_category: "全部".to_string(),
@@ -134,6 +142,7 @@ impl InstallerApp {
 
             desktop_items: Vec::new(),
             desktop_scanned_once: false,
+            desktop_scan_gen: 0,
             desktop_scan_rx: None,
             scan_include_installers: true,
             scan_include_shortcuts: true,
@@ -148,23 +157,32 @@ impl InstallerApp {
             current_extract_frac: 0.0,
             current_extract_detail: String::new(),
 
-            logs: Vec::new(),
+            logs: VecDeque::with_capacity(64),
             toast_msg: None,
             show_logs: false,
             window_title,
             window_state_path,
+            cached_hwnd: None,
             titlebar_applied: false,
             pending_restore_pos,
             last_phys_pos: None,
             last_logical_size: None,
             preferred_logical_size: [1100.0, 730.0],
-            last_window_dpi: None,
+            last_native_ppp: None,
+            dpi_changed_at: None,
             pending_dpi_refit: false,
             ui_zoom: initial_zoom,
         };
         // 异步启动首次扫描：主线程零阻塞，窗口瞬间弹出
         app.trigger_packages_scan(false);
         app
+    }
+
+    fn push_log(&mut self, line: String) {
+        if self.logs.len() >= MAX_LOGS {
+            self.logs.pop_front();
+        }
+        self.logs.push_back(line);
     }
 
     fn is_busy(&self) -> bool {
@@ -176,9 +194,8 @@ impl InstallerApp {
     }
 
     fn trigger_packages_scan(&mut self, show_toast: bool) {
-        if self.pkg_scan_rx.is_some() {
-            return;
-        }
+        self.pkg_scan_gen = self.pkg_scan_gen.wrapping_add(1);
+        let gen = self.pkg_scan_gen;
         let dir = self.packages_dir.clone();
         let install_dir = self.install_dir.clone();
         let (tx, rx) = mpsc::channel();
@@ -190,15 +207,14 @@ impl InstallerApp {
             let cfg_path = config_path_for_packages_dir(&dir);
             let saved = load_saved_config(&cfg_path);
             let list = scan_packages_dir(&dir, &saved, &install_dir);
-            let _ = tx.send(list);
+            let _ = tx.send((gen, list));
         });
     }
 
     fn trigger_desktop_scan(&mut self) {
-        if self.desktop_scan_rx.is_some() {
-            return;
-        }
         self.desktop_scanned_once = true;
+        self.desktop_scan_gen = self.desktop_scan_gen.wrapping_add(1);
+        let gen = self.desktop_scan_gen;
         let include_installers = self.scan_include_installers;
         let include_shortcuts = self.scan_include_shortcuts;
         let include_downloads = self.scan_include_downloads;
@@ -225,7 +241,7 @@ impl InstallerApp {
                 include_downloads,
                 &existing_names,
             );
-            let _ = tx.send(list);
+            let _ = tx.send((gen, list));
         });
     }
 
@@ -240,12 +256,11 @@ impl InstallerApp {
         ) {
             Ok(()) => {
                 self.toast_msg = Some("配置已保存".to_string());
-                self.logs
-                    .push(format!("已保存配置到: {}", cfg_path.display()));
+                self.push_log(format!("已保存配置到: {}", cfg_path.display()));
             }
             Err(e) => {
                 self.toast_msg = Some(e.clone());
-                self.logs.push(e);
+                self.push_log(e);
             }
         }
     }
@@ -326,35 +341,42 @@ impl InstallerApp {
     }
 
     fn poll_background_tasks(&mut self) {
+        let mut new_logs: Vec<String> = Vec::new();
+
         if let Some(rx) = &self.pkg_scan_rx {
-            if let Ok(list) = rx.try_recv() {
-                let cnt = list.len();
-                self.items = list;
-                self.selected_category = "全部".to_string();
-                self.pkg_scan_rx = None;
-                self.logs.push(format!(
-                    "已加载目录: {}（共发现 {} 个安装包）",
-                    self.packages_dir.display(),
-                    cnt
-                ));
-                if self.toast_msg.as_deref() == Some("正在扫描软件包...") {
-                    self.toast_msg = Some(format!("已扫描到 {} 个软件包", cnt));
+            if let Ok((gen, list)) = rx.try_recv() {
+                if gen == self.pkg_scan_gen {
+                    let cnt = list.len();
+                    self.items = list;
+                    self.selected_category = "全部".to_string();
+                    self.pkg_scan_rx = None;
+                    new_logs.push(format!(
+                        "已加载目录: {}（共发现 {} 个安装包）",
+                        self.packages_dir.display(),
+                        cnt
+                    ));
+                    if self.toast_msg.as_deref() == Some("正在扫描软件包...") {
+                        self.toast_msg = Some(format!("已扫描到 {} 个软件包", cnt));
+                    }
                 }
             }
         }
 
         if let Some(rx) = &self.desktop_scan_rx {
-            if let Ok(list) = rx.try_recv() {
-                let count = list.len();
-                let inst_cnt = list.iter().filter(|i| i.kind.is_direct_installer()).count();
-                let lnk_cnt = count.saturating_sub(inst_cnt);
-                self.desktop_items = list;
-                self.desktop_scan_rx = None;
-                self.toast_msg = Some(format!("发现 {} 原安装包 · {} 桌面软件", inst_cnt, lnk_cnt));
-                self.logs.push(format!(
-                    "桌面扫描完成：发现 {} 个原安装包，{} 个快捷方式软件",
-                    inst_cnt, lnk_cnt
-                ));
+            if let Ok((gen, list)) = rx.try_recv() {
+                if gen == self.desktop_scan_gen {
+                    let count = list.len();
+                    let inst_cnt = list.iter().filter(|i| i.kind.is_direct_installer()).count();
+                    let lnk_cnt = count.saturating_sub(inst_cnt);
+                    self.desktop_items = list;
+                    self.desktop_scan_rx = None;
+                    self.toast_msg =
+                        Some(format!("发现 {} 原安装包 · {} 桌面软件", inst_cnt, lnk_cnt));
+                    new_logs.push(format!(
+                        "桌面扫描完成：发现 {} 个原安装包，{} 个快捷方式软件",
+                        inst_cnt, lnk_cnt
+                    ));
+                }
             }
         }
 
@@ -379,7 +401,7 @@ impl InstallerApp {
                             item.status = status;
                         }
                     }
-                    WorkerEvent::Log(line) => self.logs.push(line),
+                    WorkerEvent::Log(line) => new_logs.push(line),
                     WorkerEvent::Finished {
                         success,
                         failed,
@@ -424,7 +446,7 @@ impl InstallerApp {
                         self.current_extract_frac = item_frac;
                         self.current_extract_detail = detail;
                     }
-                    ExtractEvent::Log(line) => self.logs.push(line),
+                    ExtractEvent::Log(line) => new_logs.push(line),
                     ExtractEvent::Finished {
                         success,
                         failed,
@@ -445,6 +467,10 @@ impl InstallerApp {
             self.extract_worker = None;
             self.trigger_packages_scan(false);
         }
+
+        for line in new_logs {
+            self.push_log(line);
+        }
     }
 
     fn categories(&self) -> Vec<String> {
@@ -464,9 +490,19 @@ impl eframe::App for InstallerApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // 优雅中止所有后台安装/提取任务，避免孤儿进程或半成品文件残留
+        if let Some(ref handle) = self.worker {
+            handle.stop_all.store(true, Ordering::SeqCst);
+        }
+        if let Some(ref handle) = self.extract_worker {
+            handle.stop_all.store(true, Ordering::SeqCst);
+        }
+
         #[cfg(target_os = "windows")]
-        let phys =
-            crate::model::win_pos::get_physical_pos(&self.window_title).or(self.last_phys_pos);
+        let phys = self
+            .cached_hwnd
+            .and_then(crate::model::win_pos::get_physical_pos)
+            .or(self.last_phys_pos);
         #[cfg(not(target_os = "windows"))]
         let phys = self.last_phys_pos;
 
@@ -489,11 +525,17 @@ impl eframe::App for InstallerApp {
             ctx.set_zoom_factor(self.ui_zoom);
         }
 
+        // 首次缓存窗口 HWND（后续零 FindWindowW 堆分配）
+        #[cfg(target_os = "windows")]
+        if self.cached_hwnd.is_none() {
+            self.cached_hwnd = crate::model::win_pos::find_window_handle(&self.window_title);
+        }
+
         // 首帧开启 Windows 11 暗色原生 Acrylic 毛玻璃
         if !self.titlebar_applied {
             #[cfg(target_os = "windows")]
-            {
-                if crate::model::win_pos::apply_gemini_frosted_glass(&self.window_title) {
+            if let Some(hwnd) = self.cached_hwnd {
+                if crate::model::win_pos::apply_gemini_frosted_glass(hwnd) {
                     self.titlebar_applied = true;
                 }
             }
@@ -503,50 +545,64 @@ impl eframe::App for InstallerApp {
             }
         }
 
-        // 启动首帧通过 Win32 物理坐标一次性恢复上次关闭前的显示器位置，并按目标屏 DPI 校准尺寸
-        if let Some((px, py)) = self.pending_restore_pos.take() {
-            #[cfg(target_os = "windows")]
-            {
-                if crate::model::win_pos::restore_physical_pos(&self.window_title, px, py) {
+        // 启动首帧通过 Win32 物理坐标一次性恢复上次关闭前的显示器位置（仅移动位置，不强改尺寸）
+        #[cfg(target_os = "windows")]
+        if let (Some(hwnd), Some((px, py))) = (self.cached_hwnd, self.pending_restore_pos) {
+            self.pending_restore_pos = None;
+            let _ = crate::model::win_pos::restore_physical_pos(hwnd, px, py);
+        }
+
+        // 监测跨屏 native_pixels_per_point 变化（4K 1.5 <-> 竖屏 2K 1.0）：
+        // 500ms 防抖保护 preferred_logical_size 不被过渡帧污染，松手后通过 ViewportCommand::InnerSize 同步 winit+OpenGL
+        let (cur_ppp, mon_size, pointer_down) = ctx.input(|i| {
+            let vp = i.viewport();
+            (
+                vp.native_pixels_per_point,
+                vp.monitor_size,
+                i.pointer.any_down(),
+            )
+        });
+        if let Some(ppp) = cur_ppp {
+            if let Some(prev) = self.last_native_ppp {
+                if (prev - ppp).abs() > 0.05 {
                     self.pending_dpi_refit = true;
+                    self.dpi_changed_at = Some(Instant::now());
                 }
             }
+            self.last_native_ppp = Some(ppp);
         }
-
-        // 监测跨屏 DPI 变化（如 4K 150% <-> 竖屏 2K 100%）：松手后自动按新屏 DPI 校准尺寸，绝不滚雪球变大
-        #[cfg(target_os = "windows")]
-        {
-            if let Some(cur_dpi) = crate::model::win_pos::get_window_dpi(&self.window_title) {
-                if let Some(prev_dpi) = self.last_window_dpi {
-                    if prev_dpi != cur_dpi {
-                        self.pending_dpi_refit = true;
-                    }
-                }
-                self.last_window_dpi = Some(cur_dpi);
+        if self.pending_dpi_refit && !pointer_down {
+            self.pending_dpi_refit = false;
+            self.dpi_changed_at = Some(Instant::now());
+            let [mut w, mut h] = self.preferred_logical_size;
+            if let Some(ms) = mon_size {
+                w = w.min((ms.x * 0.90).max(680.0));
+                h = h.min((ms.y * 0.88).max(460.0));
             }
-            let pointer_down = ctx.input(|i| i.pointer.any_down());
-            if self.pending_dpi_refit && !pointer_down {
-                self.pending_dpi_refit = false;
-                let [w, h] = self.preferred_logical_size;
-                let _ = crate::model::win_pos::fit_window_to_current_monitor(
-                    &self.window_title,
-                    w,
-                    h,
-                );
-            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(w, h)));
         }
 
         #[cfg(target_os = "windows")]
-        if let Some(pos) = crate::model::win_pos::get_physical_pos(&self.window_title) {
-            self.last_phys_pos = Some(pos);
+        if let Some(hwnd) = self.cached_hwnd {
+            if let Some(pos) = crate::model::win_pos::get_physical_pos(hwnd) {
+                self.last_phys_pos = Some(pos);
+            }
         }
+        let in_dpi_cooldown = self
+            .dpi_changed_at
+            .map(|t| t.elapsed() < Duration::from_millis(500))
+            .unwrap_or(false);
         ctx.input(|i| {
             let vp = i.viewport();
-            if !vp.minimized.unwrap_or(false) && !self.pending_dpi_refit {
+            if !vp.minimized.unwrap_or(false)
+                && !self.pending_dpi_refit
+                && !in_dpi_cooldown
+                && !pointer_down
+            {
                 if let Some(inner) = vp.inner_rect {
                     let w = inner.width() * self.ui_zoom;
                     let h = inner.height() * self.ui_zoom;
-                    if (640.0..=1800.0).contains(&w) && (440.0..=1200.0).contains(&h) {
+                    if (680.0..=1800.0).contains(&w) && (460.0..=1200.0).contains(&h) {
                         self.last_logical_size = Some([w, h]);
                         self.preferred_logical_size = [w, h];
                     }
@@ -702,19 +758,15 @@ impl InstallerApp {
                     ui,
                     &format!("{}%", (self.ui_zoom * 100.0).round() as i32),
                 )
-                .on_hover_text("点击重置默认缩放与窗口尺寸")
+                .on_hover_text("点击重置 100% 缩放与默认尺寸")
                 .clicked()
                 {
-                    self.ui_zoom = 0.92;
+                    self.ui_zoom = 1.0;
                     self.preferred_logical_size = [1100.0, 730.0];
-                    #[cfg(target_os = "windows")]
-                    {
-                        let _ = crate::model::win_pos::fit_window_to_current_monitor(
-                            &self.window_title,
-                            1100.0,
-                            730.0,
-                        );
-                    }
+                    ui.ctx()
+                        .send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(
+                            1100.0, 730.0,
+                        )));
                 }
                 if mini_chip(ui, "-").on_hover_text("缩小界面").clicked() {
                     self.ui_zoom = (self.ui_zoom - 0.08).max(0.70);
@@ -878,7 +930,9 @@ impl InstallerApp {
                             {
                                 let (renamed, rename_logs) =
                                     rename_packages_with_versions(&self.items);
-                                self.logs.extend(rename_logs);
+                                for l in rename_logs {
+                                    self.push_log(l);
+                                }
                                 if renamed > 0 {
                                     self.rescan_packages();
                                     self.toast_msg =
