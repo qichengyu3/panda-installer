@@ -284,6 +284,15 @@ pub mod win_pos {
                 std::mem::size_of::<u32>() as u32,
             );
 
+            // Windows 11 原生圆角与阴影（DWMWA_WINDOW_CORNER_PREFERENCE = 33, DWMWCP_ROUND = 2）
+            let corner_round: u32 = 2;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                33,
+                &corner_round as *const u32 as *const c_void,
+                std::mem::size_of::<u32>() as u32,
+            );
+
             let margins = Margins {
                 cx_left_width: -1,
                 cx_right_width: -1,

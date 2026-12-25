@@ -624,17 +624,34 @@ impl eframe::App for InstallerApp {
                 let full_rect = ui.max_rect();
                 egui::Image::new((self.nebula_bg.id(), full_rect.size())).paint_at(ui, full_rect);
 
-                // 1. 顶部清爽单行导航栏（取代侧边栏，彻底释放横向空间）
-                egui::TopBottomPanel::top("gemini_topbar")
+                // 1. 顶部无边框一体化磨砂导航栏（空白处支持拖动窗口与双击最大化）
+                let topbar_resp = egui::TopBottomPanel::top("gemini_topbar")
                     .frame(
                         egui::Frame::NONE
                             .fill(GEMINI_TOPBAR)
-                            .inner_margin(Margin::symmetric(22, 10))
+                            .inner_margin(Margin::symmetric(18, 9))
                             .stroke(Stroke::new(1.0_f32, GEMINI_DIVIDER)),
                     )
                     .show_inside(ui, |ui| {
                         self.render_topbar(ui, is_busy);
                     });
+
+                let bar_interact = ui.interact(
+                    topbar_resp.response.rect,
+                    egui::Id::new("frameless_titlebar_drag"),
+                    egui::Sense::click_and_drag(),
+                );
+                if bar_interact.drag_started_by(egui::PointerButton::Primary) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                }
+                if bar_interact.double_clicked() {
+                    let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_max));
+                }
+
+                // 无边框窗口 8 方向边缘自由缩放支持 + 边缘流动极光边框
+                handle_frameless_resize(ctx, full_rect);
+                draw_flowing_border_glow(ctx, ui.painter(), full_rect);
 
                 // 2. 底部磨砂状态与一键操作栏
                 egui::TopBottomPanel::bottom("gemini_bottom")
@@ -749,8 +766,37 @@ impl InstallerApp {
                 }
             });
 
-            // 右侧：常用快捷操作 + 缩放控制
+            // 右侧：无边框窗口控制按钮 + 常用快捷操作 + 缩放控制
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // 原生风格 最小化 / 最大化 / 关闭 按钮
+                if window_ctrl_btn(ui, "×", true)
+                    .on_hover_text("关闭")
+                    .clicked()
+                {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                let is_max = ui
+                    .ctx()
+                    .input(|i| i.viewport().maximized.unwrap_or(false));
+                if window_ctrl_btn(ui, if is_max { "❐" } else { "□" }, false)
+                    .on_hover_text(if is_max { "还原" } else { "最大化" })
+                    .clicked()
+                {
+                    ui.ctx()
+                        .send_viewport_cmd(egui::ViewportCommand::Maximized(!is_max));
+                }
+                if window_ctrl_btn(ui, "—", false)
+                    .on_hover_text("最小化")
+                    .clicked()
+                {
+                    ui.ctx()
+                        .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                }
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(4.0);
+
                 if mini_chip(ui, "+").on_hover_text("放大界面").clicked() {
                     self.ui_zoom = (self.ui_zoom + 0.08).min(1.25);
                 }
@@ -1632,6 +1678,145 @@ fn status_pill(
             ui.label(RichText::new(text).size(11.0).strong().color(fg))
         })
         .response
+}
+
+fn window_ctrl_btn(ui: &mut egui::Ui, symbol: &str, is_close: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(28.0, 26.0), egui::Sense::click());
+    if resp.hovered() {
+        let hover_bg = if is_close {
+            Color32::from_rgba_premultiplied(196, 48, 52, 220)
+        } else {
+            Color32::from_rgba_premultiplied(56, 60, 74, 140)
+        };
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(8), hover_bg);
+    }
+    let fg = if resp.hovered() && is_close {
+        Color32::WHITE
+    } else if resp.hovered() {
+        GEMINI_TEXT
+    } else {
+        GEMINI_MUTED
+    };
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        symbol,
+        egui::FontId::proportional(13.0),
+        fg,
+    );
+    resp
+}
+
+/// 为无边框窗口提供 8 方向边缘自由拖拽缩放
+fn handle_frameless_resize(ctx: &egui::Context, win_rect: egui::Rect) {
+    let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+    if is_max {
+        return;
+    }
+    let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else {
+        return;
+    };
+
+    const EDGE: f32 = 6.0;
+    let left = (pos.x - win_rect.min.x).abs() <= EDGE;
+    let right = (win_rect.max.x - pos.x).abs() <= EDGE;
+    let top = (pos.y - win_rect.min.y).abs() <= EDGE;
+    let bottom = (win_rect.max.y - pos.y).abs() <= EDGE;
+
+    let dir = match (left, right, top, bottom) {
+        (true, _, true, _) => Some((egui::ResizeDirection::NorthWest, egui::CursorIcon::ResizeNwSe)),
+        (_, true, true, _) => Some((egui::ResizeDirection::NorthEast, egui::CursorIcon::ResizeNeSw)),
+        (true, _, _, true) => Some((egui::ResizeDirection::SouthWest, egui::CursorIcon::ResizeNeSw)),
+        (_, true, _, true) => Some((egui::ResizeDirection::SouthEast, egui::CursorIcon::ResizeNwSe)),
+        (true, _, _, _) => Some((egui::ResizeDirection::West, egui::CursorIcon::ResizeHorizontal)),
+        (_, true, _, _) => Some((egui::ResizeDirection::East, egui::CursorIcon::ResizeHorizontal)),
+        (_, _, true, _) => Some((egui::ResizeDirection::North, egui::CursorIcon::ResizeVertical)),
+        (_, _, _, true) => Some((egui::ResizeDirection::South, egui::CursorIcon::ResizeVertical)),
+        _ => None,
+    };
+
+    if let Some((resize_dir, cursor)) = dir {
+        ctx.set_cursor_icon(cursor);
+        if ctx.input(|i| i.pointer.primary_pressed()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(resize_dir));
+        }
+    }
+}
+
+/// 在无边框窗口外缘绘制柔和流动的 Gemini 极光流光边框（冰白 -> 淡蓝 -> 靛紫）
+fn draw_flowing_border_glow(ctx: &egui::Context, painter: &egui::Painter, rect: egui::Rect) {
+    if ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
+        return;
+    }
+    ctx.request_repaint_after(Duration::from_millis(33));
+
+    let t = (ctx.input(|i| i.time) as f32) * 0.22; // 柔和匀速绕行
+    let inset = rect.shrink(1.0);
+    let w = inset.width().max(1.0);
+    let h = inset.height().max(1.0);
+    let perim = 2.0 * (w + h);
+
+    // 极细基础玻璃轮廓
+    painter.rect_stroke(
+        inset,
+        CornerRadius::same(8),
+        Stroke::new(1.0_f32, Color32::from_rgba_premultiplied(72, 78, 108, 70)),
+        egui::StrokeKind::Inside,
+    );
+
+    // 沿四条边切分 72 段，计算绕行双流光光斑（主光斑 + 对角副光斑）
+    let total_segs = 72usize;
+    let point_on_perim = |s_norm: f32| -> egui::Pos2 {
+        let d = s_norm.rem_euclid(1.0) * perim;
+        if d <= w {
+            egui::pos2(inset.min.x + d, inset.min.y)
+        } else if d <= w + h {
+            egui::pos2(inset.max.x, inset.min.y + (d - w))
+        } else if d <= 2.0 * w + h {
+            egui::pos2(inset.max.x - (d - w - h), inset.max.y)
+        } else {
+            egui::pos2(inset.min.x, inset.max.y - (d - 2.0 * w - h).min(h))
+        }
+    };
+
+    for i in 0..total_segs {
+        let s0 = i as f32 / total_segs as f32;
+        let s1 = (i + 1) as f32 / total_segs as f32;
+        let sm = (s0 + s1) * 0.5;
+
+        let p0 = point_on_perim(s0);
+        let p1 = point_on_perim(s1);
+
+        // 跳过跨角线段（转角由基础圆角边框自然衔接）
+        if (p0.x - p1.x).abs() > 0.5 && (p0.y - p1.y).abs() > 0.5 {
+            continue;
+        }
+
+        // 主流光（淡蓝冰白）+ 对角副流光（靛紫）
+        let diff1 = (sm - t).rem_euclid(1.0);
+        let dist1 = diff1.min(1.0 - diff1);
+        let g1 = (1.0 - dist1 * 5.2).clamp(0.0, 1.0).powi(2);
+
+        let t2 = (t + 0.5).fract();
+        let diff2 = (sm - t2).rem_euclid(1.0);
+        let dist2 = diff2.min(1.0 - diff2);
+        let g2 = (1.0 - dist2 * 5.2).clamp(0.0, 1.0).powi(2);
+
+        let strength = (g1 + g2 * 0.78).min(1.0);
+        if strength < 0.03 {
+            continue;
+        }
+
+        // 淡蓝冰白 (#a8c7fa) 与 极光靛紫 (#9b87f5) 平滑混合
+        let r = (168.0 * g1 + 158.0 * g2 * 0.85).min(235.0);
+        let g = (206.0 * g1 + 138.0 * g2 * 0.85).min(240.0);
+        let b = (255.0 * (g1 + g2)).min(255.0);
+        let alpha = (strength * 210.0) as u8;
+
+        let col = Color32::from_rgba_unmultiplied(r as u8, g as u8, b as u8, alpha);
+        painter.line_segment([p0, p1], Stroke::new(1.8_f32, col));
+    }
 }
 
 fn setup_chinese_fonts(ctx: &egui::Context) {
