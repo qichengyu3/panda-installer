@@ -3,7 +3,7 @@ use crate::desktop::{
     ExtractEvent, ExtractHandle, ExtractStatus,
 };
 use crate::icon::load_panda_avatar_texture;
-use crate::model::{AppItem, InstallStatus};
+use crate::model::{AppItem, InstallStatus, WindowState};
 use crate::runner::{start_install_queue, InstallHandle, WorkerEvent};
 use crate::scanner::{
     config_path_for_packages_dir, load_saved_config, rename_packages_with_versions,
@@ -82,6 +82,9 @@ pub struct InstallerApp {
     current_extract_detail: String,
 
     // 共用状态
+    window_state_path: PathBuf,
+    last_window_pos: Option<[f32; 2]>,
+    last_window_size: Option<[f32; 2]>,
     ui_zoom: f32,
     logs: Vec<String>,
     toast_msg: Option<String>,
@@ -89,7 +92,11 @@ pub struct InstallerApp {
 }
 
 impl InstallerApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        window_state_path: PathBuf,
+        initial_zoom: f32,
+    ) -> Self {
         setup_chinese_fonts(&cc.egui_ctx);
         configure_panda_style(&cc.egui_ctx);
 
@@ -132,7 +139,10 @@ impl InstallerApp {
             logs: Vec::new(),
             toast_msg: None,
             show_logs: true,
-            ui_zoom: 0.92,
+            window_state_path,
+            last_window_pos: None,
+            last_window_size: None,
+            ui_zoom: initial_zoom,
         };
         app.logs.push(format!(
             "已加载目录: {}（共发现 {} 个安装包）",
@@ -416,10 +426,43 @@ impl InstallerApp {
 }
 
 impl eframe::App for InstallerApp {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let (Some([x, y]), Some([width, height])) = (self.last_window_pos, self.last_window_size)
+        {
+            let state = WindowState {
+                x,
+                y,
+                width,
+                height,
+                ui_zoom: self.ui_zoom,
+            };
+            state.save(&self.window_state_path);
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if (ctx.zoom_factor() - self.ui_zoom).abs() > 0.005 {
             ctx.set_zoom_factor(self.ui_zoom);
         }
+        // 实时记录非最小化时的窗口位置与尺寸，关闭时写入 window.toml
+        ctx.input(|i| {
+            let vp = i.viewport();
+            let minimized = vp.minimized.unwrap_or(false);
+            if !minimized {
+                if let Some(outer) = vp.outer_rect {
+                    if outer.min.x > -10000.0 && outer.min.y > -10000.0 {
+                        self.last_window_pos = Some([outer.min.x, outer.min.y]);
+                    }
+                }
+                if let Some(inner) = vp.inner_rect {
+                    let w = inner.width();
+                    let h = inner.height();
+                    if w >= 400.0 && h >= 300.0 {
+                        self.last_window_size = Some([w, h]);
+                    }
+                }
+            }
+        });
         self.poll_background_tasks();
         if self.is_busy() || self.desktop_scan_rx.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(120));

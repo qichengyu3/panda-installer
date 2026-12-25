@@ -137,6 +137,44 @@ pub struct SavedAppEntry {
     pub selected: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WindowState {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    #[serde(default = "default_ui_zoom")]
+    pub ui_zoom: f32,
+}
+
+fn default_ui_zoom() -> f32 {
+    0.92
+}
+
+impl WindowState {
+    pub fn load(path: &std::path::Path) -> Option<Self> {
+        let text = std::fs::read_to_string(path).ok()?;
+        let state: Self = toml::from_str(&text).ok()?;
+        // 过滤最小化/异常离屏坐标
+        if !state.x.is_finite()
+            || !state.y.is_finite()
+            || state.x < -10000.0
+            || state.y < -10000.0
+            || state.width < 400.0
+            || state.height < 300.0
+        {
+            return None;
+        }
+        Some(state)
+    }
+
+    pub fn save(&self, path: &std::path::Path) {
+        if let Ok(text) = toml::to_string_pretty(self) {
+            let _ = std::fs::write(path, text);
+        }
+    }
+}
+
 /// 规范化 PE VersionInfo 或文本中的版本号字符串（剔除 0.0.0.0 / 逗号 / 尾部多余 .0）
 pub fn normalize_version_str(raw: &str) -> Option<String> {
     let cleaned = raw
