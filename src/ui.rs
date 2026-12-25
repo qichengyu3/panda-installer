@@ -2,6 +2,12 @@ use crate::desktop::{
     scan_desktop_candidates, start_extract_queue, DesktopCandidate, DesktopSourceKind,
     ExtractEvent, ExtractHandle, ExtractStatus,
 };
+use crate::foil::{
+    dark_foil_progress_bar, draw_foil_accent_strip, draw_foil_hairline, light_foil_button,
+    mono_label, FOCUS_SILVER, FOIL_INK, HAIRLINE_10, HAIRLINE_15, PANEL_BG, PANEL_INSET,
+    PRINT_SHEET, SPECTRAL_AMBER, SPECTRAL_GREEN, SPECTRAL_RED, TEXT_PLACEHOLDER, TEXT_PRIMARY,
+    TEXT_SECONDARY,
+};
 use crate::icon::load_panda_avatar_texture;
 use crate::model::{AppItem, InstallStatus, WindowState};
 use crate::runner::{start_install_queue, InstallHandle, WorkerEvent};
@@ -9,31 +15,13 @@ use crate::scanner::{
     config_path_for_packages_dir, load_saved_config, rename_packages_with_versions,
     resolve_default_packages_dir, save_config, scan_packages_dir,
 };
-use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
+use eframe::egui::{self, Color32, CornerRadius, Margin, Pos2, Rect, RichText, Stroke, Vec2};
 use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
-
-// 真实熊猫原色调色板（暖米白毛 + 浅燕麦绒 + 绒墨黑 + 自然竹林绿）
-const PANDA_BG: Color32 = Color32::from_rgb(246, 244, 238); // 暖米白熊猫毛底色
-const PANDA_CARD: Color32 = Color32::from_rgb(255, 255, 253); // 柔暖纯白卡片
-const PANDA_INK: Color32 = Color32::from_rgb(31, 33, 36); // 绒墨黑（耳朵/手臂）
-const PANDA_MUTED: Color32 = Color32::from_rgb(115, 112, 104); // 柔和暖石灰
-const PANDA_BORDER: Color32 = Color32::from_rgb(225, 220, 209); // 浅燕麦边框
-const BAMBOO_GREEN: Color32 = Color32::from_rgb(76, 139, 66); // 自然竹叶绿主色
-const BAMBOO_LIGHT: Color32 = Color32::from_rgb(233, 243, 228); // 淡竹林底色
-const OAT_TEXT: Color32 = Color32::from_rgb(138, 96, 52); // 熊猫浅棕肚皮暖色字
-const OAT_LIGHT: Color32 = Color32::from_rgb(244, 236, 222); // 浅燕麦底色
-const SKY_BLUE: Color32 = Color32::from_rgb(54, 120, 190);
-const SKY_LIGHT: Color32 = Color32::from_rgb(234, 243, 252);
-const WARN_AMBER: Color32 = Color32::from_rgb(194, 112, 24);
-const WARN_LIGHT: Color32 = Color32::from_rgb(253, 245, 230);
-const ERR_RED: Color32 = Color32::from_rgb(206, 66, 66);
-const ERR_LIGHT: Color32 = Color32::from_rgb(253, 237, 237);
-const LOG_BG: Color32 = Color32::from_rgb(240, 238, 231); // 浅暖竹纸日志底
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveTab {
@@ -51,6 +39,8 @@ enum DesktopFilter {
 pub struct InstallerApp {
     active_tab: ActiveTab,
     panda_avatar: egui::TextureHandle,
+    /// 全窗口共享的一盏指针灯（离屏 300px，驱动所有银箔光栅衍射）
+    shared_lamp: Pos2,
 
     // 装机列表状态
     packages_dir: PathBuf,
@@ -102,7 +92,7 @@ impl InstallerApp {
         pending_restore_pos: Option<(i32, i32)>,
     ) -> Self {
         setup_chinese_fonts(&cc.egui_ctx);
-        configure_panda_style(&cc.egui_ctx);
+        configure_foil_dark_style(&cc.egui_ctx);
 
         let packages_dir = resolve_default_packages_dir();
         let cfg_path = config_path_for_packages_dir(&packages_dir);
@@ -113,6 +103,7 @@ impl InstallerApp {
         let mut app = Self {
             active_tab: ActiveTab::InstallList,
             panda_avatar,
+            shared_lamp: Pos2::new(260.0, 140.0),
             packages_dir,
             install_dir: saved.install_dir,
             apply_install_dir: saved.apply_install_dir,
@@ -172,7 +163,7 @@ impl InstallerApp {
             self.packages_dir.display(),
             self.items.len()
         ));
-        self.toast_msg = Some(format!("扫描完成，发现 {} 个软件包", self.items.len()));
+        self.toast_msg = Some(format!("已发现 {} 个软件包", self.items.len()));
     }
 
     fn trigger_desktop_scan(&mut self) {
@@ -197,7 +188,7 @@ impl InstallerApp {
 
         let (tx, rx) = mpsc::channel();
         self.desktop_scan_rx = Some(rx);
-        self.toast_msg = Some("正在扫描桌面软件与安装包...".to_string());
+        self.toast_msg = Some("正在扫描桌面...".to_string());
 
         thread::spawn(move || {
             let list = scan_desktop_candidates(
@@ -220,7 +211,7 @@ impl InstallerApp {
             &self.items,
         ) {
             Ok(()) => {
-                self.toast_msg = Some("配置已保存好啦".to_string());
+                self.toast_msg = Some("配置已保存".to_string());
                 self.logs
                     .push(format!("已保存配置到: {}", cfg_path.display()));
             }
@@ -240,7 +231,7 @@ impl InstallerApp {
             .collect();
 
         if selected_items.is_empty() {
-            self.toast_msg = Some("请先勾选至少一个软件哦".to_string());
+            self.toast_msg = Some("请至少勾选一个软件".to_string());
             return;
         }
 
@@ -252,7 +243,7 @@ impl InstallerApp {
 
         self.total_to_install = selected_items.len();
         self.completed_count = 0;
-        self.toast_msg = Some("正在安静地逐个安装中...".to_string());
+        self.toast_msg = Some("正在静默安装...".to_string());
         self.show_logs = true;
 
         let log_path = self
@@ -280,7 +271,7 @@ impl InstallerApp {
             .collect();
 
         if selected.is_empty() {
-            self.toast_msg = Some("请先勾选要提取的桌面软件或安装包哦".to_string());
+            self.toast_msg = Some("请先勾选要提取的项目".to_string());
             return;
         }
 
@@ -294,7 +285,7 @@ impl InstallerApp {
         self.extracted_count = 0;
         self.current_extract_frac = 0.0;
         self.current_extract_detail.clear();
-        self.toast_msg = Some("正在把选中的软件提取到软件包目录...".to_string());
+        self.toast_msg = Some("正在提取到软件包...".to_string());
         self.show_logs = true;
 
         let handle = start_extract_queue(
@@ -307,7 +298,6 @@ impl InstallerApp {
     }
 
     fn poll_background_tasks(&mut self) {
-        // 1. 轮询桌面扫描结果
         if let Some(rx) = &self.desktop_scan_rx {
             if let Ok(list) = rx.try_recv() {
                 let count = list.len();
@@ -315,10 +305,7 @@ impl InstallerApp {
                 let lnk_cnt = count.saturating_sub(inst_cnt);
                 self.desktop_items = list;
                 self.desktop_scan_rx = None;
-                self.toast_msg = Some(format!(
-                    "桌面扫描完成：{} 个原安装包 · {} 个桌面软件",
-                    inst_cnt, lnk_cnt
-                ));
+                self.toast_msg = Some(format!("{} 原安装包 · {} 桌面软件", inst_cnt, lnk_cnt));
                 self.logs.push(format!(
                     "桌面扫描完成：发现 {} 个原安装包，{} 个快捷方式软件",
                     inst_cnt, lnk_cnt
@@ -326,7 +313,6 @@ impl InstallerApp {
             }
         }
 
-        // 2. 轮询安装队列
         let mut install_finished = false;
         if let Some(handle) = &self.worker {
             while let Ok(ev) = handle.rx.try_recv() {
@@ -355,7 +341,7 @@ impl InstallerApp {
                         skipped,
                     } => {
                         self.toast_msg = Some(format!(
-                            "装完啦：成功 {} · 失败 {} · 跳过 {}",
+                            "完成：成功 {} · 失败 {} · 跳过 {}",
                             success, failed, skipped
                         ));
                         install_finished = true;
@@ -367,7 +353,6 @@ impl InstallerApp {
             self.worker = None;
         }
 
-        // 3. 轮询提取队列
         let mut extract_finished = false;
         if let Some(handle) = &self.extract_worker {
             while let Ok(ev) = handle.rx.try_recv() {
@@ -403,7 +388,7 @@ impl InstallerApp {
                         self.current_extract_frac = 0.0;
                         self.current_extract_detail.clear();
                         self.toast_msg = Some(format!(
-                            "提取完成：成功 {} · 失败 {} · 跳过 {}（装机列表已同步更新）",
+                            "提取完成：成功 {} · 失败 {} · 跳过 {}",
                             success, failed, skipped
                         ));
                         extract_finished = true;
@@ -413,7 +398,6 @@ impl InstallerApp {
         }
         if extract_finished {
             self.extract_worker = None;
-            // 自动刷新主装机列表，立即可见新提取的软件
             let cfg_path = config_path_for_packages_dir(&self.packages_dir);
             let saved = load_saved_config(&cfg_path);
             self.items = scan_packages_dir(&self.packages_dir, &saved, &self.install_dir);
@@ -434,8 +418,8 @@ impl InstallerApp {
 impl eframe::App for InstallerApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         #[cfg(target_os = "windows")]
-        let phys = crate::model::win_pos::get_physical_pos(&self.window_title)
-            .or(self.last_phys_pos);
+        let phys =
+            crate::model::win_pos::get_physical_pos(&self.window_title).or(self.last_phys_pos);
         #[cfg(not(target_os = "windows"))]
         let phys = self.last_phys_pos;
 
@@ -458,12 +442,17 @@ impl eframe::App for InstallerApp {
             ctx.set_zoom_factor(self.ui_zoom);
         }
 
-        // 仅在启动首帧通过 Win32 物理坐标一次性恢复上次关闭前的显示器位置
+        // 启动首帧通过 Win32 物理坐标一次性恢复上次关闭前的显示器位置
         if let Some((px, py)) = self.pending_restore_pos.take() {
             #[cfg(target_os = "windows")]
             {
                 let _ = crate::model::win_pos::restore_physical_pos(&self.window_title, px, py);
             }
+        }
+
+        // 实时更新共享指针灯位置（距屏幕 300px）
+        if let Some(pointer) = ctx.input(|i| i.pointer.hover_pos()) {
+            self.shared_lamp = pointer;
         }
 
         // 记录窗口真实物理位置与逻辑尺寸
@@ -475,7 +464,6 @@ impl eframe::App for InstallerApp {
             let vp = i.viewport();
             if !vp.minimized.unwrap_or(false) {
                 if let Some(inner) = vp.inner_rect {
-                    // 还原为 100% 基准逻辑尺寸，避免乘除 zoom 漂移
                     let w = inner.width() * self.ui_zoom;
                     let h = inner.height() * self.ui_zoom;
                     if w >= 400.0 && h >= 300.0 {
@@ -484,70 +472,62 @@ impl eframe::App for InstallerApp {
                 }
             }
         });
+
         self.poll_background_tasks();
         if self.is_busy() || self.desktop_scan_rx.is_some() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(120));
+            ctx.request_repaint_after(std::time::Duration::from_millis(80));
         }
 
         let is_busy = self.is_busy();
+        let lamp = self.shared_lamp;
 
-        // 顶部柔和卡片栏（紧凑响应式布局，适配 1K/2K/4K 屏）
-        egui::TopBottomPanel::top("top_panel")
+        // 1. Collector Navigation：近黑印张边缘轻导航 + 动态光栅底线
+        let top_resp = egui::TopBottomPanel::top("collector_nav")
             .frame(
                 egui::Frame::NONE
-                    .fill(PANDA_CARD)
-                    .inner_margin(Margin::symmetric(14, 10))
-                    .stroke(Stroke::new(1.0_f32, PANDA_BORDER)),
+                    .fill(PRINT_SHEET)
+                    .inner_margin(Margin::symmetric(20, 11)),
             )
             .show(ctx, |ui| {
-                // 第一行：动漫熊猫头像 + 标题 + 页签切换 + 缩放控制
-                ui.horizontal_wrapped(|ui| {
-                    draw_panda_avatar(ui, &self.panda_avatar, 36.0);
-                    ui.add_space(4.0);
-                    ui.vertical(|ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new("熊猫装机盒")
-                                    .size(16.5)
-                                    .strong()
-                                    .color(PANDA_INK),
-                            );
-                            badge(
-                                ui,
-                                &format!("v{}", env!("CARGO_PKG_VERSION")),
-                                OAT_LIGHT,
-                                OAT_TEXT,
-                            );
-                        });
-                        let sub = if self.worker.is_some() {
-                            "正在努力啃竹子装软件中..."
-                        } else if self.extract_worker.is_some() {
-                            "正在把桌面软件收进小背包..."
-                        } else {
-                            "离线一键装机 · 桌面扫描提取"
-                        };
-                        ui.label(RichText::new(sub).size(11.0).color(PANDA_MUTED));
-                    });
+                ui.horizontal(|ui| {
+                    // 动漫熊猫头像 + 细银框
+                    let (avatar_rect, _) =
+                        ui.allocate_exact_size(Vec2::splat(32.0), egui::Sense::hover());
+                    egui::Image::new((self.panda_avatar.id(), Vec2::splat(32.0)))
+                        .paint_at(ui, avatar_rect);
+                    ui.painter().rect_stroke(
+                        avatar_rect,
+                        CornerRadius::same(8),
+                        Stroke::new(1.0_f32, HAIRLINE_15),
+                        egui::StrokeKind::Inside,
+                    );
 
-                    ui.add_space(12.0);
+                    ui.add_space(6.0);
 
-                    // 两个圆角胶囊页签
+                    ui.label(
+                        RichText::new("熊猫装机盒")
+                            .size(16.5)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.label(mono_label(&format!("V{}", env!("CARGO_PKG_VERSION"))));
+
+                    ui.add_space(18.0);
+
+                    // 轻导航页签
                     ui.add_enabled_ui(!is_busy, |ui| {
-                        let tab1_active = self.active_tab == ActiveTab::InstallList;
-                        let tab1_label = format!("装机列表 ({})", self.items.len());
-                        if tab_button(ui, &tab1_label, tab1_active).clicked() {
+                        let t1 = self.active_tab == ActiveTab::InstallList;
+                        if nav_tab(ui, &format!("装机列表 ({})", self.items.len()), t1).clicked() {
                             self.active_tab = ActiveTab::InstallList;
                         }
-
-                        ui.add_space(2.0);
-
-                        let tab2_active = self.active_tab == ActiveTab::DesktopExtract;
-                        let tab2_label = if self.desktop_scanned_once {
+                        ui.add_space(4.0);
+                        let t2 = self.active_tab == ActiveTab::DesktopExtract;
+                        let t2_label = if self.desktop_scanned_once {
                             format!("桌面提取 ({})", self.desktop_items.len())
                         } else {
                             "桌面提取".to_string()
                         };
-                        if tab_button(ui, &tab2_label, tab2_active).clicked() {
+                        if nav_tab(ui, &t2_label, t2).clicked() {
                             self.active_tab = ActiveTab::DesktopExtract;
                             if !self.desktop_scanned_once {
                                 self.trigger_desktop_scan();
@@ -556,44 +536,34 @@ impl eframe::App for InstallerApp {
                     });
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        // 紧凑缩放微调按钮（适配 4K/2K/1K 不同观感）
-                        if pill_button(ui, "+", PANDA_BG, PANDA_INK)
-                            .on_hover_text("放大界面")
-                            .clicked()
-                        {
+                        // 克制的缩放控制
+                        if ghost_button(ui, "+").on_hover_text("放大界面").clicked() {
                             self.ui_zoom = (self.ui_zoom + 0.08).min(1.25);
                         }
-                        if pill_button(
+                        if ghost_button(
                             ui,
                             &format!("{}%", (self.ui_zoom * 100.0).round() as i32),
-                            PANDA_BG,
-                            PANDA_MUTED,
                         )
-                        .on_hover_text("点击重置默认缩放")
+                        .on_hover_text("重置默认缩放")
                         .clicked()
                         {
                             self.ui_zoom = 0.92;
                         }
-                        if pill_button(ui, "-", PANDA_BG, PANDA_INK)
-                            .on_hover_text("缩小界面")
-                            .clicked()
-                        {
+                        if ghost_button(ui, "-").on_hover_text("缩小界面").clicked() {
                             self.ui_zoom = (self.ui_zoom - 0.08).max(0.70);
                         }
 
                         if let Some(msg) = &self.toast_msg {
-                            ui.add_space(4.0);
+                            ui.add_space(6.0);
                             egui::Frame::NONE
-                                .fill(BAMBOO_LIGHT)
-                                .corner_radius(CornerRadius::same(12))
-                                .inner_margin(Margin::symmetric(9, 3))
+                                .fill(PANEL_BG)
+                                .corner_radius(CornerRadius::same(99))
+                                .stroke(Stroke::new(1.0_f32, HAIRLINE_15))
+                                .inner_margin(Margin::symmetric(10, 3))
                                 .show(ui, |ui| {
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new(msg)
-                                                .size(11.0)
-                                                .color(BAMBOO_GREEN)
-                                                .strong(),
+                                            RichText::new(msg).size(11.5).color(FOCUS_SILVER),
                                         )
                                         .truncate(),
                                     );
@@ -601,23 +571,99 @@ impl eframe::App for InstallerApp {
                         }
                     });
                 });
+            });
+        draw_foil_hairline(
+            &ctx.layer_painter(top_resp.response.layer_id),
+            top_resp.response.rect,
+            lamp,
+        );
 
-                ui.add_space(7.0);
+        // 2. 底部行动面板：浅银箔主按钮 + 暗银箔衍射进度条 + 折叠日志
+        egui::TopBottomPanel::bottom("bottom_dock")
+            .frame(
+                egui::Frame::NONE
+                    .fill(PANEL_BG)
+                    .inner_margin(Margin::symmetric(20, 12))
+                    .stroke(Stroke::new(1.0_f32, HAIRLINE_10)),
+            )
+            .show(ctx, |ui| {
+                if self.active_tab == ActiveTab::InstallList {
+                    self.render_install_bottom_bar(ui, lamp);
+                } else {
+                    self.render_extract_bottom_bar(ui, lamp);
+                }
 
-                // 第二行：软件包目录（两页共用）
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("软件包位置").size(11.5).color(PANDA_MUTED));
+                if self.show_logs {
+                    ui.add_space(10.0);
                     egui::Frame::NONE
-                        .fill(PANDA_BG)
-                        .corner_radius(CornerRadius::same(6))
-                        .stroke(Stroke::new(1.0_f32, PANDA_BORDER))
-                        .inner_margin(Margin::symmetric(8, 3))
+                        .fill(PRINT_SHEET)
+                        .corner_radius(CornerRadius::same(10))
+                        .stroke(Stroke::new(1.0_f32, HAIRLINE_10))
+                        .inner_margin(Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            egui::ScrollArea::vertical()
+                                .max_height(78.0)
+                                .stick_to_bottom(true)
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    for line in &self.logs {
+                                        ui.label(
+                                            RichText::new(line)
+                                                .monospace()
+                                                .size(11.5)
+                                                .color(TEXT_SECONDARY),
+                                        );
+                                    }
+                                });
+                        });
+                }
+            });
+
+        // 3. 中间近黑印张主体
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::NONE
+                    .fill(PRINT_SHEET)
+                    .inner_margin(Margin::symmetric(20, 14)),
+            )
+            .show(ctx, |ui| {
+                // 统一暗面板控制区（#141319 + 1px 10% 细白边 + 16px 圆角）
+                self.render_control_deck(ui, is_busy);
+                ui.add_space(12.0);
+
+                if self.active_tab == ActiveTab::InstallList {
+                    self.render_install_list(ui, is_busy, lamp);
+                } else {
+                    self.render_desktop_extract_list(ui, is_busy, lamp);
+                }
+            });
+    }
+}
+
+impl InstallerApp {
+    fn render_control_deck(&mut self, ui: &mut egui::Ui, is_busy: bool) {
+        egui::Frame::NONE
+            .fill(PANEL_BG)
+            .corner_radius(CornerRadius::same(16))
+            .stroke(Stroke::new(1.0_f32, HAIRLINE_10))
+            .inner_margin(Margin::symmetric(16, 12))
+            .show(ui, |ui| {
+                // 第一行：软件包路径
+                ui.horizontal(|ui| {
+                    ui.label(mono_label("PACKAGES"));
+                    ui.add_space(4.0);
+                    egui::Frame::NONE
+                        .fill(PANEL_INSET)
+                        .corner_radius(CornerRadius::same(10))
+                        .stroke(Stroke::new(1.0_f32, HAIRLINE_15))
+                        .inner_margin(Margin::symmetric(10, 5))
                         .show(ui, |ui| {
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(self.packages_dir.display().to_string())
-                                        .size(11.5)
-                                        .color(PANDA_INK),
+                                        .monospace()
+                                        .size(12.0)
+                                        .color(TEXT_PRIMARY),
                                 )
                                 .truncate(),
                             );
@@ -626,24 +672,21 @@ impl eframe::App for InstallerApp {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.add_enabled_ui(!is_busy, |ui| {
                             if self.active_tab == ActiveTab::InstallList {
-                                if pill_button(ui, "保存配置", PANDA_BG, PANDA_INK).clicked() {
+                                if ghost_button(ui, "保存配置").clicked() {
                                     self.save_current_config();
                                 }
-                                if pill_button(ui, "重新扫描", BAMBOO_LIGHT, BAMBOO_GREEN).clicked()
-                                {
+                                if silver_outline_button(ui, "重新扫描").clicked() {
                                     self.rescan_packages();
                                 }
-                            } else if pill_button(ui, "重扫桌面", BAMBOO_LIGHT, BAMBOO_GREEN)
-                                .clicked()
-                            {
+                            } else if silver_outline_button(ui, "重扫桌面").clicked() {
                                 self.trigger_desktop_scan();
                             }
 
-                            if pill_button(ui, "打开目录", PANDA_BG, PANDA_INK).clicked() {
+                            if ghost_button(ui, "打开目录").clicked() {
                                 let _ = std::fs::create_dir_all(&self.packages_dir);
                                 let _ = Command::new("explorer").arg(&self.packages_dir).spawn();
                             }
-                            if pill_button(ui, "切换目录", PANDA_BG, PANDA_INK).clicked() {
+                            if ghost_button(ui, "切换目录").clicked() {
                                 if let Some(dir) = rfd::FileDialog::new()
                                     .set_directory(&self.packages_dir)
                                     .pick_folder()
@@ -656,21 +699,33 @@ impl eframe::App for InstallerApp {
                     });
                 });
 
-                ui.add_space(5.0);
+                ui.add_space(10.0);
+                // 极细 1px 裁切分隔线
+                let sep_rect = ui.available_rect_before_wrap();
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(sep_rect.min.x, sep_rect.min.y),
+                        Pos2::new(sep_rect.max.x, sep_rect.min.y),
+                    ],
+                    Stroke::new(1.0_f32, HAIRLINE_10),
+                );
+                ui.add_space(10.0);
 
-                // 第三行：根据当前页签展示对应核心设置（自动换行防裁切）
+                // 第二行：按当前页签展示安装位置或提取参数
                 if self.active_tab == ActiveTab::InstallList {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("默认安装位置").size(11.5).color(PANDA_MUTED));
+                        ui.label(mono_label("INSTALL TO"));
+                        ui.add_space(4.0);
                         ui.add_enabled(
                             !is_busy,
                             egui::TextEdit::singleline(&mut self.install_dir)
-                                .hint_text("例如 D:\\Software")
-                                .desired_width(175.0)
-                                .margin(Margin::symmetric(6, 3)),
+                                .hint_text("D:\\Software")
+                                .font(egui::FontId::monospace(12.5))
+                                .desired_width(190.0)
+                                .margin(Margin::symmetric(10, 5)),
                         );
                         ui.add_enabled_ui(!is_busy, |ui| {
-                            if pill_button(ui, "选择位置", PANDA_BG, PANDA_INK).clicked() {
+                            if ghost_button(ui, "选择位置").clicked() {
                                 let start_dir = PathBuf::from(&self.install_dir);
                                 let mut dlg = rfd::FileDialog::new();
                                 if start_dir.exists() {
@@ -681,36 +736,37 @@ impl eframe::App for InstallerApp {
                                 }
                             }
                         });
-                        ui.add_space(4.0);
+                        ui.add_space(8.0);
                         ui.add_enabled(
                             !is_busy,
                             egui::Checkbox::new(
                                 &mut self.apply_install_dir,
                                 RichText::new("自动套用安装路径")
-                                    .size(11.5)
-                                    .color(PANDA_INK),
+                                    .size(13.0)
+                                    .color(TEXT_PRIMARY),
                             ),
                         );
+                        ui.add_space(4.0);
                         ui.add_enabled(
                             !is_busy,
                             egui::Checkbox::new(
                                 &mut self.create_shortcut_for_zip,
                                 RichText::new("ZIP 建桌面快捷方式")
-                                    .size(11.5)
-                                    .color(PANDA_INK),
+                                    .size(13.0)
+                                    .color(TEXT_PRIMARY),
                             ),
                         );
                     });
                 } else {
                     ui.horizontal_wrapped(|ui| {
+                        ui.label(mono_label("SOURCES"));
+                        ui.add_space(4.0);
                         ui.add_enabled_ui(!is_busy && self.desktop_scan_rx.is_none(), |ui| {
                             let mut need_rescan = false;
                             if ui
                                 .checkbox(
                                     &mut self.scan_include_installers,
-                                    RichText::new("桌面安装包")
-                                        .size(11.5)
-                                        .color(PANDA_INK),
+                                    RichText::new("桌面安装包").size(13.0).color(TEXT_PRIMARY),
                                 )
                                 .changed()
                             {
@@ -719,9 +775,9 @@ impl eframe::App for InstallerApp {
                             if ui
                                 .checkbox(
                                     &mut self.scan_include_shortcuts,
-                                    RichText::new("桌面软件(.lnk)")
-                                        .size(11.5)
-                                        .color(PANDA_INK),
+                                    RichText::new("桌面软件 (.lnk)")
+                                        .size(13.0)
+                                        .color(TEXT_PRIMARY),
                                 )
                                 .changed()
                             {
@@ -730,9 +786,7 @@ impl eframe::App for InstallerApp {
                             if ui
                                 .checkbox(
                                     &mut self.scan_include_downloads,
-                                    RichText::new("含下载目录")
-                                        .size(11.5)
-                                        .color(PANDA_INK),
+                                    RichText::new("含下载目录").size(13.0).color(TEXT_PRIMARY),
                                 )
                                 .changed()
                             {
@@ -743,131 +797,48 @@ impl eframe::App for InstallerApp {
                             }
                         });
 
-                        ui.add_space(6.0);
-                        ui.label(RichText::new("分类:").size(11.5).color(PANDA_MUTED));
+                        ui.add_space(10.0);
+                        ui.label(mono_label("FOLDER"));
                         ui.add_enabled(
                             !is_busy,
                             egui::TextEdit::singleline(&mut self.extract_category)
                                 .hint_text("留空放根目录")
-                                .desired_width(82.0)
-                                .margin(Margin::symmetric(6, 2)),
+                                .desired_width(92.0)
+                                .margin(Margin::symmetric(8, 4)),
                         );
 
-                        ui.add_space(4.0);
+                        ui.add_space(6.0);
                         ui.add_enabled(
                             !is_busy,
                             egui::Checkbox::new(
                                 &mut self.move_instead_of_copy,
-                                RichText::new("原安装包移动(不留副本)")
-                                    .size(11.5)
-                                    .color(PANDA_INK),
+                                RichText::new("原安装包改为移动")
+                                    .size(13.0)
+                                    .color(TEXT_SECONDARY),
                             ),
                         );
                     });
                 }
             });
-
-        // 底部柔和操作栏 + 可折叠日志
-        egui::TopBottomPanel::bottom("bottom_panel")
-            .frame(
-                egui::Frame::NONE
-                    .fill(PANDA_CARD)
-                    .inner_margin(Margin::symmetric(14, 9))
-                    .stroke(Stroke::new(1.0_f32, PANDA_BORDER)),
-            )
-            .show(ctx, |ui| {
-                if self.active_tab == ActiveTab::InstallList {
-                    self.render_install_bottom_bar(ui);
-                } else {
-                    self.render_extract_bottom_bar(ui);
-                }
-
-                if self.show_logs {
-                    ui.add_space(7.0);
-                    egui::Frame::NONE
-                        .fill(LOG_BG)
-                        .corner_radius(CornerRadius::same(8))
-                        .stroke(Stroke::new(1.0_f32, PANDA_BORDER))
-                        .inner_margin(Margin::symmetric(8, 6))
-                        .show(ui, |ui| {
-                            egui::ScrollArea::vertical()
-                                .max_height(74.0)
-                                .stick_to_bottom(true)
-                                .auto_shrink([false, false])
-                                .show(ui, |ui| {
-                                    for line in &self.logs {
-                                        ui.label(
-                                            RichText::new(line)
-                                                .size(11.0)
-                                                .color(Color32::from_rgb(72, 82, 92)),
-                                        );
-                                    }
-                                });
-                        });
-                }
-            });
-
-        // 中间主体区
-        egui::CentralPanel::default()
-            .frame(
-                egui::Frame::NONE
-                    .fill(PANDA_BG)
-                    .inner_margin(Margin::symmetric(14, 10)),
-            )
-            .show(ctx, |ui| {
-                if self.active_tab == ActiveTab::InstallList {
-                    self.render_install_list(ui, is_busy);
-                } else {
-                    self.render_desktop_extract_list(ui, is_busy);
-                }
-            });
     }
-}
 
-impl InstallerApp {
-    fn render_install_bottom_bar(&mut self, ui: &mut egui::Ui) {
+    fn render_install_bottom_bar(&mut self, ui: &mut egui::Ui, lamp: Pos2) {
         let is_running = self.worker.is_some();
         let selected_count = self.items.iter().filter(|i| i.selected).count();
 
         ui.horizontal(|ui| {
             if !is_running {
-                let btn = egui::Button::new(
-                    RichText::new(format!("一键安装选中软件 ({})", selected_count))
-                        .size(13.0)
-                        .strong()
-                        .color(Color32::WHITE),
-                )
-                .fill(if selected_count > 0 && !self.is_busy() {
-                    PANDA_INK
-                } else {
-                    Color32::from_rgb(185, 190, 196)
-                })
-                .corner_radius(CornerRadius::same(15))
-                .min_size(Vec2::new(172.0, 30.0));
-
-                if ui
-                    .add_enabled(selected_count > 0 && !self.is_busy(), btn)
+                let label = format!("一键安装选中软件 ({})", selected_count);
+                if light_foil_button(ui, &label, 200.0, selected_count > 0 && !self.is_busy(), lamp)
                     .clicked()
                 {
                     self.start_install();
                 }
             } else if let Some(handle) = &self.worker {
-                let skip_btn =
-                    egui::Button::new(RichText::new("跳过当前").strong().color(WARN_AMBER))
-                        .fill(WARN_LIGHT)
-                        .stroke(Stroke::new(1.0_f32, WARN_AMBER))
-                        .corner_radius(CornerRadius::same(18))
-                        .min_size(Vec2::new(96.0, 36.0));
-                if ui.add(skip_btn).clicked() {
+                if danger_outline_button(ui, "跳过当前", SPECTRAL_AMBER).clicked() {
                     handle.skip_current.store(true, Ordering::SeqCst);
                 }
-
-                let stop_btn = egui::Button::new(RichText::new("停止队列").strong().color(ERR_RED))
-                    .fill(ERR_LIGHT)
-                    .stroke(Stroke::new(1.0_f32, ERR_RED))
-                    .corner_radius(CornerRadius::same(18))
-                    .min_size(Vec2::new(96.0, 36.0));
-                if ui.add(stop_btn).clicked() {
+                if danger_outline_button(ui, "停止队列", SPECTRAL_RED).clicked() {
                     handle.stop_all.store(true, Ordering::SeqCst);
                 }
             }
@@ -880,70 +851,40 @@ impl InstallerApp {
                 0.0
             };
             let progress_text = if self.total_to_install > 0 {
-                format!("已完成 {} / {}", self.completed_count, self.total_to_install)
+                format!("INSTALLED {} / {}", self.completed_count, self.total_to_install)
             } else {
-                format!(
-                    "共 {} 个软件包，已勾选 {} 个",
-                    self.items.len(),
-                    selected_count
-                )
+                format!("READY · {} TOTAL · {} SELECTED", self.items.len(), selected_count)
             };
 
-            let bar_w = (ui.available_width() - 125.0).max(120.0);
-            ui.add(
-                egui::ProgressBar::new(progress)
-                    .desired_width(bar_w)
-                    .fill(BAMBOO_GREEN)
-                    .corner_radius(CornerRadius::same(8))
-                    .text(RichText::new(progress_text).size(11.5).color(PANDA_INK))
-                    .animate(is_running),
-            );
+            let bar_w = (ui.available_width() - 135.0).max(120.0);
+            dark_foil_progress_bar(ui, progress, bar_w, &progress_text, lamp, is_running);
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let toggle_text = if self.show_logs { "收起日志" } else { "展开日志" };
-                if pill_button(ui, toggle_text, PANDA_BG, PANDA_MUTED).clicked() {
+                if ghost_button(ui, toggle_text).clicked() {
                     self.show_logs = !self.show_logs;
                 }
-                if self.show_logs && pill_button(ui, "清空", PANDA_BG, PANDA_MUTED).clicked() {
+                if self.show_logs && ghost_button(ui, "清空").clicked() {
                     self.logs.clear();
                 }
             });
         });
     }
 
-    fn render_extract_bottom_bar(&mut self, ui: &mut egui::Ui) {
+    fn render_extract_bottom_bar(&mut self, ui: &mut egui::Ui, lamp: Pos2) {
         let is_extracting = self.extract_worker.is_some();
         let selected_count = self.desktop_items.iter().filter(|i| i.selected).count();
 
         ui.horizontal(|ui| {
             if !is_extracting {
-                let btn = egui::Button::new(
-                    RichText::new(format!("提取选中项到软件包 ({})", selected_count))
-                        .size(13.0)
-                        .strong()
-                        .color(Color32::WHITE),
-                )
-                .fill(if selected_count > 0 && !self.is_busy() {
-                    BAMBOO_GREEN
-                } else {
-                    Color32::from_rgb(185, 190, 196)
-                })
-                .corner_radius(CornerRadius::same(15))
-                .min_size(Vec2::new(186.0, 30.0));
-
-                if ui
-                    .add_enabled(selected_count > 0 && !self.is_busy(), btn)
+                let label = format!("提取选中项到软件包 ({})", selected_count);
+                if light_foil_button(ui, &label, 210.0, selected_count > 0 && !self.is_busy(), lamp)
                     .clicked()
                 {
                     self.start_extract();
                 }
             } else if let Some(handle) = &self.extract_worker {
-                let stop_btn = egui::Button::new(RichText::new("停止提取").strong().color(ERR_RED))
-                    .fill(ERR_LIGHT)
-                    .stroke(Stroke::new(1.0_f32, ERR_RED))
-                    .corner_radius(CornerRadius::same(18))
-                    .min_size(Vec2::new(110.0, 36.0));
-                if ui.add(stop_btn).clicked() {
+                if danger_outline_button(ui, "停止提取", SPECTRAL_RED).clicked() {
                     handle.stop_all.store(true, Ordering::SeqCst);
                 }
             }
@@ -966,57 +907,49 @@ impl InstallerApp {
                     (progress * 100.0).round() as i32
                 )
             } else if self.total_to_extract > 0 {
-                format!("已提取 {} / {}", self.extracted_count, self.total_to_extract)
+                format!("EXTRACTED {} / {}", self.extracted_count, self.total_to_extract)
             } else {
                 format!(
-                    "桌面扫描到 {} 项，已勾选 {} 项",
+                    "SCANNED {} ITEMS · {} SELECTED",
                     self.desktop_items.len(),
                     selected_count
                 )
             };
 
-            let bar_w = (ui.available_width() - 125.0).max(120.0);
-            ui.add(
-                egui::ProgressBar::new(progress)
-                    .desired_width(bar_w)
-                    .fill(BAMBOO_GREEN)
-                    .corner_radius(CornerRadius::same(8))
-                    .text(RichText::new(progress_text).size(11.5).color(PANDA_INK))
-                    .animate(is_extracting),
-            );
+            let bar_w = (ui.available_width() - 135.0).max(120.0);
+            dark_foil_progress_bar(ui, progress, bar_w, &progress_text, lamp, is_extracting);
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let toggle_text = if self.show_logs { "收起日志" } else { "展开日志" };
-                if pill_button(ui, toggle_text, PANDA_BG, PANDA_MUTED).clicked() {
+                if ghost_button(ui, toggle_text).clicked() {
                     self.show_logs = !self.show_logs;
                 }
-                if self.show_logs && pill_button(ui, "清空", PANDA_BG, PANDA_MUTED).clicked() {
+                if self.show_logs && ghost_button(ui, "清空").clicked() {
                     self.logs.clear();
                 }
             });
         });
     }
 
-    fn render_install_list(&mut self, ui: &mut egui::Ui, is_busy: bool) {
-        // 快捷选择 & 分类筛选栏
+    fn render_install_list(&mut self, ui: &mut egui::Ui, is_busy: bool, lamp: Pos2) {
         ui.horizontal_wrapped(|ui| {
             ui.add_enabled_ui(!is_busy, |ui| {
-                if pill_button(ui, "全选", PANDA_CARD, PANDA_INK).clicked() {
+                if pill_filter(ui, "全选", false).clicked() {
                     for item in &mut self.items {
                         item.selected = true;
                     }
                 }
-                if pill_button(ui, "全不选", PANDA_CARD, PANDA_INK).clicked() {
+                if pill_filter(ui, "全不选", false).clicked() {
                     for item in &mut self.items {
                         item.selected = false;
                     }
                 }
-                if pill_button(ui, "仅选未装", PANDA_CARD, SKY_BLUE).clicked() {
+                if pill_filter(ui, "仅选未装", false).clicked() {
                     for item in &mut self.items {
                         item.selected = !item.installed_locally;
                     }
                 }
-                if pill_button(ui, "仅选可静默", PANDA_CARD, BAMBOO_GREEN).clicked() {
+                if pill_filter(ui, "仅选静默", false).clicked() {
                     for item in &mut self.items {
                         item.selected =
                             item.kind.is_auto_silent() || !item.silent_args.trim().is_empty();
@@ -1028,37 +961,24 @@ impl InstallerApp {
                     .filter(|i| i.filename_missing_version())
                     .count();
                 if missing_ver_cnt > 0
-                    && pill_button(
-                        ui,
-                        &format!("补全文件名版本号 ({})", missing_ver_cnt),
-                        OAT_LIGHT,
-                        OAT_TEXT,
-                    )
-                    .clicked()
+                    && silver_outline_button(ui, &format!("补全版本号 ({})", missing_ver_cnt))
+                        .clicked()
                 {
                     let (renamed, rename_logs) = rename_packages_with_versions(&self.items);
                     self.logs.extend(rename_logs);
                     if renamed > 0 {
                         self.rescan_packages();
-                        self.toast_msg =
-                            Some(format!("已为 {} 个软件包文件名补全版本号", renamed));
-                    } else {
-                        self.toast_msg = Some("没有需要补全版本号的文件".to_string());
+                        self.toast_msg = Some(format!("已补全 {} 个文件名版本号", renamed));
                     }
                 }
             });
 
-            ui.add_space(8.0);
+            ui.add_space(6.0);
 
             let cats = self.categories();
             for cat in cats {
                 let active = self.selected_category == cat;
-                let (bg, fg) = if active {
-                    (PANDA_INK, Color32::WHITE)
-                } else {
-                    (PANDA_CARD, PANDA_MUTED)
-                };
-                if pill_button(ui, &cat, bg, fg).clicked() {
+                if pill_filter(ui, &cat, active).clicked() {
                     self.selected_category = cat;
                 }
             }
@@ -1067,8 +987,8 @@ impl InstallerApp {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.search_query)
                         .hint_text("搜索软件名...")
-                        .desired_width(170.0)
-                        .margin(Margin::symmetric(10, 5)),
+                        .desired_width(175.0)
+                        .margin(Margin::symmetric(12, 5)),
                 );
             });
         });
@@ -1078,46 +998,37 @@ impl InstallerApp {
         if self.items.is_empty() {
             ui.centered_and_justified(|ui| {
                 egui::Frame::NONE
-                    .fill(PANDA_CARD)
-                    .corner_radius(CornerRadius::same(18))
-                    .stroke(Stroke::new(1.0_f32, PANDA_BORDER))
-                    .inner_margin(Margin::symmetric(36, 30))
+                    .fill(PANEL_BG)
+                    .corner_radius(CornerRadius::same(20))
+                    .stroke(Stroke::new(1.0_f32, HAIRLINE_10))
+                    .inner_margin(Margin::symmetric(40, 32))
                     .show(ui, |ui| {
                         ui.vertical_centered(|ui| {
-                            draw_panda_avatar(ui, &self.panda_avatar, 80.0);
-                            ui.add_space(12.0);
+                            ui.add(egui::Image::new((
+                                self.panda_avatar.id(),
+                                Vec2::splat(72.0),
+                            )));
+                            ui.add_space(14.0);
                             ui.label(
-                                RichText::new("文件夹里还是空空的呢")
+                                RichText::new("当前软件包目录为空")
                                     .size(18.0)
                                     .strong()
-                                    .color(PANDA_INK),
+                                    .color(TEXT_PRIMARY),
                             );
-                            ui.add_space(8.0);
+                            ui.add_space(6.0);
                             ui.label(
-                                RichText::new(format!(
-                                    "把你准备好的 .exe / .msi / .zip 放进：\n{}",
-                                    self.packages_dir.display()
-                                ))
-                                .size(13.0)
-                                .color(PANDA_MUTED),
+                                RichText::new(self.packages_dir.display().to_string())
+                                    .monospace()
+                                    .size(12.5)
+                                    .color(TEXT_SECONDARY),
                             );
-                            ui.add_space(16.0);
-                            ui.horizontal(|ui| {
-                                if pill_button(ui, "直接扫描桌面提取", BAMBOO_GREEN, Color32::WHITE)
-                                    .clicked()
-                                {
-                                    self.active_tab = ActiveTab::DesktopExtract;
-                                    self.trigger_desktop_scan();
-                                }
-                                ui.add_space(8.0);
-                                if pill_button(ui, "打开软件包目录", PANDA_INK, Color32::WHITE)
-                                    .clicked()
-                                {
-                                    let _ = std::fs::create_dir_all(&self.packages_dir);
-                                    let _ =
-                                        Command::new("explorer").arg(&self.packages_dir).spawn();
-                                }
-                            });
+                            ui.add_space(18.0);
+                            if light_foil_button(ui, "直接扫描桌面提取", 180.0, true, lamp)
+                                .clicked()
+                            {
+                                self.active_tab = ActiveTab::DesktopExtract;
+                                self.trigger_desktop_scan();
+                            }
                         });
                     });
             });
@@ -1141,20 +1052,21 @@ impl InstallerApp {
                         continue;
                     }
 
-                    let border_color = match item.status {
-                        InstallStatus::Installing => BAMBOO_GREEN,
-                        InstallStatus::Failed(_) => ERR_RED,
-                        _ if item.selected => Color32::from_rgb(198, 214, 202),
-                        _ => PANDA_BORDER,
+                    let stroke_col = match item.status {
+                        InstallStatus::Installing => FOCUS_SILVER,
+                        InstallStatus::Failed(_) => SPECTRAL_RED,
+                        _ if item.selected => HAIRLINE_15,
+                        _ => HAIRLINE_10,
                     };
 
-                    egui::Frame::NONE
-                        .fill(PANDA_CARD)
-                        .corner_radius(CornerRadius::same(10))
-                        .stroke(Stroke::new(1.0_f32, border_color))
-                        .inner_margin(Margin::symmetric(10, 7))
+                    let frame_resp = egui::Frame::NONE
+                        .fill(PANEL_BG)
+                        .corner_radius(CornerRadius::same(14))
+                        .stroke(Stroke::new(1.0_f32, stroke_col))
+                        .inner_margin(Margin::symmetric(14, 10))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
+                                ui.add_space(4.0);
                                 ui.add_enabled(
                                     !is_busy,
                                     egui::Checkbox::new(&mut item.selected, ""),
@@ -1164,41 +1076,34 @@ impl InstallerApp {
                                     ui.horizontal_wrapped(|ui| {
                                         ui.label(
                                             RichText::new(&item.name)
-                                                .size(13.0)
+                                                .size(14.0)
                                                 .strong()
-                                                .color(PANDA_INK),
+                                                .color(TEXT_PRIMARY),
                                         )
                                         .on_hover_text(item.full_path.display().to_string());
 
-                                        badge(ui, &item.category, OAT_LIGHT, OAT_TEXT);
-
                                         if let Some(ref ver) = item.version {
-                                            badge(
-                                                ui,
-                                                &format!("v{}", ver),
-                                                PANDA_BG,
-                                                PANDA_INK,
-                                            );
+                                            mono_badge(ui, &format!("v{}", ver), FOCUS_SILVER);
                                         }
-
-                                        let (k_bg, k_fg) = if item.kind.is_auto_silent() {
-                                            (BAMBOO_LIGHT, BAMBOO_GREEN)
-                                        } else {
-                                            (WARN_LIGHT, WARN_AMBER)
-                                        };
-                                        badge(ui, item.kind.label(), k_bg, k_fg);
-
+                                        dark_badge(ui, &item.category, TEXT_SECONDARY);
+                                        dark_badge(
+                                            ui,
+                                            item.kind.label(),
+                                            if item.kind.is_auto_silent() {
+                                                FOCUS_SILVER
+                                            } else {
+                                                SPECTRAL_AMBER
+                                            },
+                                        );
                                         if item.installed_locally {
-                                            badge(ui, "本机已有", SKY_LIGHT, SKY_BLUE)
-                                                .on_hover_text(
-                                                    "检测到本机已安装同名软件（默认取消勾选防重复装，需要重装可手动勾选）",
-                                                );
+                                            dark_badge(ui, "本机已有", SPECTRAL_GREEN)
+                                                .on_hover_text("检测到本机已安装同名软件");
                                         }
-
                                         ui.label(
                                             RichText::new(item.size_display())
+                                                .monospace()
                                                 .size(11.5)
-                                                .color(PANDA_MUTED),
+                                                .color(TEXT_SECONDARY),
                                         );
                                     });
                                 });
@@ -1208,19 +1113,19 @@ impl InstallerApp {
                                     |ui| {
                                         match &item.status {
                                             InstallStatus::Pending => {
-                                                badge(ui, "待安装", PANDA_BG, PANDA_MUTED);
+                                                dark_badge(ui, "待安装", TEXT_SECONDARY);
                                             }
                                             InstallStatus::Installing => {
-                                                badge(ui, "安装中...", BAMBOO_LIGHT, BAMBOO_GREEN);
+                                                dark_badge(ui, "安装中", FOCUS_SILVER);
                                             }
                                             InstallStatus::Success => {
-                                                badge(ui, "已完成", BAMBOO_GREEN, Color32::WHITE);
+                                                dark_badge(ui, "已完成", SPECTRAL_GREEN);
                                             }
                                             InstallStatus::Skipped => {
-                                                badge(ui, "已跳过", WARN_LIGHT, WARN_AMBER);
+                                                dark_badge(ui, "已跳过", SPECTRAL_AMBER);
                                             }
                                             InstallStatus::Failed(err) => {
-                                                badge(ui, "失败", ERR_LIGHT, ERR_RED)
+                                                dark_badge(ui, "失败", SPECTRAL_RED)
                                                     .on_hover_text(err);
                                             }
                                         }
@@ -1230,25 +1135,40 @@ impl InstallerApp {
                                         ui.add_enabled(
                                             !is_busy,
                                             egui::TextEdit::singleline(&mut item.silent_args)
-                                                .hint_text("静默参数（留空=手动装）")
-                                                .desired_width(175.0)
-                                                .margin(Margin::symmetric(6, 3)),
+                                                .hint_text("静默参数（留空=手动）")
+                                                .font(egui::FontId::monospace(12.0))
+                                                .desired_width(180.0)
+                                                .margin(Margin::symmetric(8, 4)),
                                         );
                                     },
                                 );
                             });
                         });
 
+                    // 选中或安装中：左侧绘制 3px 暗银箔衍射饰条
+                    if item.selected || matches!(item.status, InstallStatus::Installing) {
+                        let r = frame_resp.response.rect;
+                        let strip = Rect::from_min_max(
+                            Pos2::new(r.min.x + 2.0, r.min.y + 8.0),
+                            Pos2::new(r.min.x + 5.0, r.max.y - 8.0),
+                        );
+                        let intensity = if matches!(item.status, InstallStatus::Installing) {
+                            1.0
+                        } else {
+                            0.72
+                        };
+                        draw_foil_accent_strip(ui.painter(), strip, lamp, intensity);
+                    }
+
                     ui.add_space(8.0);
                 }
             });
     }
 
-    fn render_desktop_extract_list(&mut self, ui: &mut egui::Ui, is_busy: bool) {
-        // 筛选 & 快捷选择条
+    fn render_desktop_extract_list(&mut self, ui: &mut egui::Ui, is_busy: bool, lamp: Pos2) {
         ui.horizontal_wrapped(|ui| {
             ui.add_enabled_ui(!is_busy, |ui| {
-                if pill_button(ui, "全选原安装包", PANDA_CARD, BAMBOO_GREEN).clicked() {
+                if pill_filter(ui, "全选原安装包", false).clicked() {
                     for it in &mut self.desktop_items {
                         if it.kind.is_direct_installer()
                             && !matches!(it.status, ExtractStatus::AlreadyExists)
@@ -1257,27 +1177,21 @@ impl InstallerApp {
                         }
                     }
                 }
-                if pill_button(ui, "全不选", PANDA_CARD, PANDA_INK).clicked() {
+                if pill_filter(ui, "全不选", false).clicked() {
                     for it in &mut self.desktop_items {
                         it.selected = false;
                     }
                 }
             });
 
-            ui.add_space(8.0);
+            ui.add_space(6.0);
 
             for (flt, label) in [
                 (DesktopFilter::All, "全部"),
-                (DesktopFilter::InstallersOnly, "仅看原安装包"),
-                (DesktopFilter::ShortcutsOnly, "仅看桌面软件 (.lnk)"),
+                (DesktopFilter::InstallersOnly, "原安装包"),
+                (DesktopFilter::ShortcutsOnly, "桌面软件 (.lnk)"),
             ] {
-                let active = self.desktop_filter == flt;
-                let (bg, fg) = if active {
-                    (PANDA_INK, Color32::WHITE)
-                } else {
-                    (PANDA_CARD, PANDA_MUTED)
-                };
-                if pill_button(ui, label, bg, fg).clicked() {
+                if pill_filter(ui, label, self.desktop_filter == flt).clicked() {
                     self.desktop_filter = flt;
                 }
             }
@@ -1286,33 +1200,29 @@ impl InstallerApp {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.desktop_search)
                         .hint_text("搜索桌面软件...")
-                        .desired_width(170.0)
-                        .margin(Margin::symmetric(10, 5)),
+                        .desired_width(175.0)
+                        .margin(Margin::symmetric(12, 5)),
                 );
             });
         });
 
-        ui.add_space(10.0);
+        ui.add_space(12.0);
 
         if self.desktop_scan_rx.is_some() {
             ui.centered_and_justified(|ui| {
                 ui.vertical_centered(|ui| {
-                    draw_panda_avatar(ui, &self.panda_avatar, 68.0);
-                    ui.add_space(10.0);
+                    ui.add(egui::Image::new((
+                        self.panda_avatar.id(),
+                        Vec2::splat(68.0),
+                    )));
+                    ui.add_space(12.0);
                     ui.label(
-                        RichText::new("小熊猫正在翻看桌面快捷方式和安装包...")
-                            .size(14.0)
-                            .color(PANDA_INK),
+                        RichText::new("正在扫描桌面软件与安装包...")
+                            .size(14.5)
+                            .color(TEXT_PRIMARY),
                     );
-                    ui.add_space(10.0);
-                    ui.add(
-                        egui::ProgressBar::new(0.6)
-                            .desired_width(240.0)
-                            .fill(BAMBOO_GREEN)
-                            .corner_radius(CornerRadius::same(8))
-                            .text(RichText::new("扫描中...").size(11.5).color(PANDA_INK))
-                            .animate(true),
-                    );
+                    ui.add_space(12.0);
+                    dark_foil_progress_bar(ui, 0.55, 240.0, "SCANNING DESKTOP...", lamp, true);
                 });
             });
             return;
@@ -1320,15 +1230,11 @@ impl InstallerApp {
 
         if self.desktop_items.is_empty() {
             ui.centered_and_justified(|ui| {
-                ui.vertical_centered(|ui| {
-                    draw_panda_avatar(ui, &self.panda_avatar, 72.0);
-                    ui.add_space(10.0);
-                    ui.label(
-                        RichText::new("桌面上没有发现可提取的安装包或软件快捷方式")
-                            .size(15.0)
-                            .color(PANDA_MUTED),
-                    );
-                });
+                ui.label(
+                    RichText::new("桌面上没有发现可提取的安装包或快捷方式")
+                        .size(14.5)
+                        .color(TEXT_SECONDARY),
+                );
             });
             return;
         }
@@ -1360,22 +1266,20 @@ impl InstallerApp {
                         continue;
                     }
 
-                    let border_color = match item.status {
-                        ExtractStatus::Extracting => BAMBOO_GREEN,
-                        ExtractStatus::Failed(_) => ERR_RED,
-                        _ if item.selected => Color32::from_rgb(176, 218, 191),
-                        _ => PANDA_BORDER,
+                    let stroke_col = match item.status {
+                        ExtractStatus::Extracting => FOCUS_SILVER,
+                        ExtractStatus::Failed(_) => SPECTRAL_RED,
+                        _ if item.selected => HAIRLINE_15,
+                        _ => HAIRLINE_10,
                     };
 
                     let hover_detail = match &item.kind {
-                        DesktopSourceKind::ShortcutAppDir { app_dir, .. } => {
-                            format!(
-                                "启动程序: {}\n打包目录: {}\n提取为: {}",
-                                item.source_path.display(),
-                                app_dir.display(),
-                                item.output_filename()
-                            )
-                        }
+                        DesktopSourceKind::ShortcutAppDir { app_dir, .. } => format!(
+                            "启动程序: {}\n打包目录: {}\n提取为: {}",
+                            item.source_path.display(),
+                            app_dir.display(),
+                            item.output_filename()
+                        ),
                         _ => format!(
                             "源文件: {}\n提取为: {}",
                             item.source_path.display(),
@@ -1383,13 +1287,14 @@ impl InstallerApp {
                         ),
                     };
 
-                    egui::Frame::NONE
-                        .fill(PANDA_CARD)
-                        .corner_radius(CornerRadius::same(10))
-                        .stroke(Stroke::new(1.0_f32, border_color))
-                        .inner_margin(Margin::symmetric(10, 7))
+                    let frame_resp = egui::Frame::NONE
+                        .fill(PANEL_BG)
+                        .corner_radius(CornerRadius::same(14))
+                        .stroke(Stroke::new(1.0_f32, stroke_col))
+                        .inner_margin(Margin::symmetric(14, 10))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
+                                ui.add_space(4.0);
                                 ui.add_enabled(
                                     !is_busy,
                                     egui::Checkbox::new(&mut item.selected, ""),
@@ -1399,43 +1304,40 @@ impl InstallerApp {
                                     ui.horizontal_wrapped(|ui| {
                                         ui.label(
                                             RichText::new(&item.name)
-                                                .size(13.0)
+                                                .size(14.0)
                                                 .strong()
-                                                .color(PANDA_INK),
+                                                .color(TEXT_PRIMARY),
                                         )
                                         .on_hover_text(&hover_detail);
 
-                                        badge(ui, &item.source_location, OAT_LIGHT, OAT_TEXT);
-
                                         if let Some(ref ver) = item.version {
-                                            badge(
-                                                ui,
-                                                &format!("v{}", ver),
-                                                PANDA_BG,
-                                                PANDA_INK,
-                                            );
+                                            mono_badge(ui, &format!("v{}", ver), FOCUS_SILVER);
                                         }
-
-                                        let (k_bg, k_fg) = if item.kind.is_direct_installer() {
-                                            (BAMBOO_LIGHT, BAMBOO_GREEN)
-                                        } else {
-                                            (SKY_LIGHT, SKY_BLUE)
-                                        };
-                                        badge(ui, &item.kind.badge_label(), k_bg, k_fg);
-
+                                        dark_badge(ui, &item.source_location, TEXT_SECONDARY);
+                                        dark_badge(
+                                            ui,
+                                            &item.kind.badge_label(),
+                                            if item.kind.is_direct_installer() {
+                                                SPECTRAL_GREEN
+                                            } else {
+                                                FOCUS_SILVER
+                                            },
+                                        );
                                         ui.label(
                                             RichText::new(item.size_display())
+                                                .monospace()
                                                 .size(11.5)
-                                                .color(PANDA_MUTED),
+                                                .color(TEXT_SECONDARY),
                                         );
                                     });
 
-                                    // 第二小行：提取结果文件名 + 温和提示
+                                    ui.add_space(2.0);
                                     ui.horizontal_wrapped(|ui| {
                                         ui.label(
                                             RichText::new(format!("-> {}", item.output_filename()))
+                                                .monospace()
                                                 .size(11.5)
-                                                .color(PANDA_MUTED),
+                                                .color(TEXT_SECONDARY),
                                         )
                                         .on_hover_text(&hover_detail);
 
@@ -1443,7 +1345,7 @@ impl InstallerApp {
                                             ui.label(
                                                 RichText::new(format!("· {}", warn))
                                                     .size(11.5)
-                                                    .color(WARN_AMBER),
+                                                    .color(SPECTRAL_AMBER),
                                             );
                                         }
                                     });
@@ -1453,22 +1355,22 @@ impl InstallerApp {
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| match &item.status {
                                         ExtractStatus::Pending => {
-                                            badge(ui, "可提取", PANDA_BG, PANDA_MUTED);
+                                            dark_badge(ui, "可提取", TEXT_SECONDARY);
                                         }
                                         ExtractStatus::AlreadyExists => {
-                                            badge(ui, "软件包已有", SKY_LIGHT, SKY_BLUE);
+                                            dark_badge(ui, "已有", FOCUS_SILVER);
                                         }
                                         ExtractStatus::Extracting => {
-                                            badge(ui, "提取中...", BAMBOO_LIGHT, BAMBOO_GREEN);
+                                            dark_badge(ui, "提取中", FOCUS_SILVER);
                                         }
                                         ExtractStatus::Done => {
-                                            badge(ui, "已提取", BAMBOO_GREEN, Color32::WHITE);
+                                            dark_badge(ui, "已提取", SPECTRAL_GREEN);
                                         }
                                         ExtractStatus::Skipped => {
-                                            badge(ui, "已取消", WARN_LIGHT, WARN_AMBER);
+                                            dark_badge(ui, "已取消", SPECTRAL_AMBER);
                                         }
                                         ExtractStatus::Failed(err) => {
-                                            badge(ui, "失败", ERR_LIGHT, ERR_RED)
+                                            dark_badge(ui, "失败", SPECTRAL_RED)
                                                 .on_hover_text(err);
                                         }
                                     },
@@ -1476,45 +1378,92 @@ impl InstallerApp {
                             });
                         });
 
-                    ui.add_space(7.0);
+                    if item.selected || matches!(item.status, ExtractStatus::Extracting) {
+                        let r = frame_resp.response.rect;
+                        let strip = Rect::from_min_max(
+                            Pos2::new(r.min.x + 2.0, r.min.y + 8.0),
+                            Pos2::new(r.min.x + 5.0, r.max.y - 8.0),
+                        );
+                        draw_foil_accent_strip(ui.painter(), strip, lamp, 0.8);
+                    }
+
+                    ui.add_space(8.0);
                 }
             });
     }
 }
 
-/// 展示真实熊猫圆形头像纹理
-fn draw_panda_avatar(ui: &mut egui::Ui, tex: &egui::TextureHandle, size: f32) {
-    ui.add(egui::Image::new((tex.id(), Vec2::splat(size))));
-}
-
-fn tab_button(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
+fn nav_tab(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
     let (bg, fg, border) = if active {
-        (PANDA_INK, Color32::WHITE, PANDA_INK)
+        (PANEL_BG, TEXT_PRIMARY, FOCUS_SILVER)
     } else {
-        (PANDA_BG, PANDA_INK, PANDA_BORDER)
+        (Color32::TRANSPARENT, TEXT_SECONDARY, Color32::TRANSPARENT)
     };
-    let btn = egui::Button::new(RichText::new(label).size(12.0).strong().color(fg))
+    let btn = egui::Button::new(RichText::new(label).size(13.0).color(fg))
         .fill(bg)
         .stroke(Stroke::new(1.0_f32, border))
-        .corner_radius(CornerRadius::same(14))
-        .min_size(Vec2::new(98.0, 28.0));
+        .corner_radius(CornerRadius::same(99))
+        .min_size(Vec2::new(96.0, 29.0));
     ui.add(btn)
 }
 
-fn pill_button(ui: &mut egui::Ui, label: &str, bg: Color32, fg: Color32) -> egui::Response {
-    let btn = egui::Button::new(RichText::new(label).size(11.5).color(fg))
+fn ghost_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    let btn = egui::Button::new(RichText::new(label).size(12.5).color(TEXT_SECONDARY))
+        .fill(PANEL_INSET)
+        .stroke(Stroke::new(1.0_f32, HAIRLINE_10))
+        .corner_radius(CornerRadius::same(10));
+    ui.add(btn)
+}
+
+fn silver_outline_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    let btn = egui::Button::new(RichText::new(label).size(12.5).color(TEXT_PRIMARY))
+        .fill(PANEL_BG)
+        .stroke(Stroke::new(1.0_f32, FOCUS_SILVER))
+        .corner_radius(CornerRadius::same(10));
+    ui.add(btn)
+}
+
+fn danger_outline_button(ui: &mut egui::Ui, label: &str, color: Color32) -> egui::Response {
+    let btn = egui::Button::new(RichText::new(label).size(13.0).strong().color(color))
+        .fill(PANEL_INSET)
+        .stroke(Stroke::new(1.0_f32, color))
+        .corner_radius(CornerRadius::same(12))
+        .min_size(Vec2::new(96.0, 38.0));
+    ui.add(btn)
+}
+
+fn pill_filter(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
+    let (bg, fg, border) = if active {
+        (Color32::from_rgb(233, 232, 240), FOIL_INK, FOCUS_SILVER)
+    } else {
+        (PANEL_BG, TEXT_SECONDARY, HAIRLINE_10)
+    };
+    let btn = egui::Button::new(RichText::new(label).size(12.5).color(fg))
         .fill(bg)
-        .stroke(Stroke::new(1.0_f32, PANDA_BORDER))
-        .corner_radius(CornerRadius::same(12));
+        .stroke(Stroke::new(1.0_f32, border))
+        .corner_radius(CornerRadius::same(99));
     ui.add(btn)
 }
 
-fn badge(ui: &mut egui::Ui, text: &str, bg: Color32, fg: Color32) -> egui::Response {
+fn dark_badge(ui: &mut egui::Ui, text: &str, fg: Color32) -> egui::Response {
     egui::Frame::NONE
-        .fill(bg)
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(6, 1))
-        .show(ui, |ui| ui.label(RichText::new(text).size(10.5).color(fg)))
+        .fill(PANEL_INSET)
+        .corner_radius(CornerRadius::same(99))
+        .stroke(Stroke::new(1.0_f32, HAIRLINE_10))
+        .inner_margin(Margin::symmetric(8, 2))
+        .show(ui, |ui| ui.label(RichText::new(text).size(11.0).color(fg)))
+        .response
+}
+
+fn mono_badge(ui: &mut egui::Ui, text: &str, fg: Color32) -> egui::Response {
+    egui::Frame::NONE
+        .fill(PRINT_SHEET)
+        .corner_radius(CornerRadius::same(99))
+        .stroke(Stroke::new(1.0_f32, HAIRLINE_15))
+        .inner_margin(Margin::symmetric(8, 2))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).monospace().size(11.0).color(fg))
+        })
         .response
 }
 
@@ -1551,24 +1500,44 @@ fn setup_chinese_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-fn configure_panda_style(ctx: &egui::Context) {
-    let mut visuals = egui::Visuals::light();
-    visuals.panel_fill = PANDA_BG;
-    visuals.window_fill = PANDA_CARD;
-    visuals.extreme_bg_color = Color32::WHITE;
-    visuals.faint_bg_color = PANDA_BG;
-    visuals.selection.bg_fill = BAMBOO_LIGHT;
-    visuals.selection.stroke = Stroke::new(1.0_f32, BAMBOO_GREEN);
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, PANDA_INK);
-    visuals.widgets.inactive.bg_fill = PANDA_CARD;
-    visuals.widgets.inactive.weak_bg_fill = PANDA_CARD;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, PANDA_BORDER);
-    visuals.widgets.inactive.corner_radius = CornerRadius::same(8);
-    visuals.widgets.hovered.bg_fill = BAMBOO_LIGHT;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, BAMBOO_GREEN);
-    visuals.widgets.hovered.corner_radius = CornerRadius::same(8);
-    visuals.widgets.active.bg_fill = BAMBOO_GREEN;
-    visuals.widgets.active.corner_radius = CornerRadius::same(8);
-    visuals.window_corner_radius = CornerRadius::same(12);
-    ctx.set_visuals(visuals);
+fn configure_foil_dark_style(ctx: &egui::Context) {
+    let mut visuals = egui::Visuals::dark();
+    visuals.panel_fill = PRINT_SHEET;
+    visuals.window_fill = PANEL_BG;
+    visuals.extreme_bg_color = PRINT_SHEET;
+    visuals.faint_bg_color = PANEL_INSET;
+    visuals.override_text_color = Some(TEXT_PRIMARY);
+    visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(201, 200, 212, 50);
+    visuals.selection.stroke = Stroke::new(1.0_f32, FOCUS_SILVER);
+
+    visuals.widgets.noninteractive.bg_fill = PANEL_BG;
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, HAIRLINE_10);
+
+    visuals.widgets.inactive.bg_fill = PANEL_INSET;
+    visuals.widgets.inactive.weak_bg_fill = PANEL_INSET;
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT_SECONDARY);
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, HAIRLINE_15);
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(10);
+
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(28, 27, 36);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, FOCUS_SILVER);
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(10);
+
+    visuals.widgets.active.bg_fill = Color32::from_rgb(38, 37, 48);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
+    visuals.widgets.active.bg_stroke = Stroke::new(1.5_f32, FOCUS_SILVER);
+    visuals.widgets.active.corner_radius = CornerRadius::same(10);
+
+    visuals.window_corner_radius = CornerRadius::same(16);
+    visuals.text_cursor.stroke = Stroke::new(1.5_f32, FOCUS_SILVER);
+
+    let mut style = (*ctx.style()).clone();
+    style.visuals = visuals;
+    style.spacing.item_spacing = Vec2::new(8.0, 6.0);
+    style.spacing.button_padding = Vec2::new(10.0, 5.0);
+    // 占位文字颜色 #6c6b78
+    let _ = TEXT_PLACEHOLDER;
+    ctx.set_style(style);
 }
