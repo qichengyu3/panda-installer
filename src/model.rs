@@ -198,8 +198,13 @@ pub mod win_pos {
     }
 
     const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOMOVE: u32 = 0x0002;
     const SWP_NOZORDER: u32 = 0x0004;
+    const SWP_FRAMECHANGED: u32 = 0x0020;
     const MONITOR_DEFAULTTONULL: u32 = 0;
+    const GWL_STYLE: i32 = -16;
+    const WS_CAPTION: i32 = 0x00C0_0000;
+    const WS_SYSMENU: i32 = 0x0008_0000;
 
     #[link(name = "user32")]
     extern "system" {
@@ -207,6 +212,8 @@ pub mod win_pos {
         fn GetWindowRect(hwnd: *mut c_void, lp_rect: *mut Rect) -> i32;
         fn IsIconic(hwnd: *mut c_void) -> i32;
         fn MonitorFromPoint(pt: Point, dw_flags: u32) -> *mut c_void;
+        fn GetWindowLongW(hwnd: *mut c_void, n_index: i32) -> i32;
+        fn SetWindowLongW(hwnd: *mut c_void, n_index: i32, dw_new_long: i32) -> i32;
         fn SetWindowPos(
             hwnd: *mut c_void,
             hwnd_insert_after: *mut c_void,
@@ -276,6 +283,22 @@ pub mod win_pos {
             return false;
         }
         unsafe {
+            // 清除 WS_CAPTION | WS_SYSMENU，彻底隐藏系统残留的幽灵「最小化/最大化/关闭」三键
+            let style = GetWindowLongW(hwnd, GWL_STYLE);
+            let clean_style = style & !(WS_CAPTION | WS_SYSMENU);
+            if clean_style != style {
+                let _ = SetWindowLongW(hwnd, GWL_STYLE, clean_style);
+                let _ = SetWindowPos(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
+                );
+            }
+
             let dark_mode: u32 = 1;
             let _ = DwmSetWindowAttribute(
                 hwnd,

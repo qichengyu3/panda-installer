@@ -624,8 +624,8 @@ impl eframe::App for InstallerApp {
                 let full_rect = ui.max_rect();
                 egui::Image::new((self.nebula_bg.id(), full_rect.size())).paint_at(ui, full_rect);
 
-                // 1. 顶部无边框一体化磨砂导航栏（空白处支持拖动窗口与双击最大化）
-                let topbar_resp = egui::TopBottomPanel::top("gemini_topbar")
+                // 1. 顶部无边框一体化磨砂导航栏（空白缝隙支持拖动窗口与双击最大化，不遮挡按钮点击）
+                egui::TopBottomPanel::top("gemini_topbar")
                     .frame(
                         egui::Frame::NONE
                             .fill(GEMINI_TOPBAR)
@@ -635,19 +635,6 @@ impl eframe::App for InstallerApp {
                     .show_inside(ui, |ui| {
                         self.render_topbar(ui, is_busy);
                     });
-
-                let bar_interact = ui.interact(
-                    topbar_resp.response.rect,
-                    egui::Id::new("frameless_titlebar_drag"),
-                    egui::Sense::click_and_drag(),
-                );
-                if bar_interact.drag_started_by(egui::PointerButton::Primary) {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-                }
-                if bar_interact.double_clicked() {
-                    let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_max));
-                }
 
                 // 无边框窗口 8 方向边缘自由缩放支持 + 边缘流动极光边框
                 handle_frameless_resize(ctx, full_rect);
@@ -852,6 +839,26 @@ impl InstallerApp {
                         let _ = Command::new("explorer").arg(&self.packages_dir).spawn();
                     }
                 });
+
+                // 仅将按钮之间的剩余空白区域作为窗口拖拽/双击最大化热区，绝不拦截任何按钮点击
+                let drag_rect = ui.available_rect_before_wrap();
+                if drag_rect.width() > 8.0 {
+                    let drag_resp = ui.interact(
+                        drag_rect,
+                        egui::Id::new("frameless_titlebar_drag"),
+                        egui::Sense::click_and_drag(),
+                    );
+                    if drag_resp.drag_started_by(egui::PointerButton::Primary) {
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                    }
+                    if drag_resp.double_clicked() {
+                        let is_max = ui
+                            .ctx()
+                            .input(|i| i.viewport().maximized.unwrap_or(false));
+                        ui.ctx()
+                            .send_viewport_cmd(egui::ViewportCommand::Maximized(!is_max));
+                    }
+                }
             });
         });
     }
