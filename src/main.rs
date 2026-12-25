@@ -1,7 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod desktop;
-mod foil;
 mod icon;
 mod model;
 mod runner;
@@ -38,9 +37,8 @@ fn main() -> eframe::Result<()> {
     let viewport = egui::ViewportBuilder::default()
         .with_title(title.clone())
         .with_icon(icon::panda_window_icon())
-        .with_transparent(true)
         .with_inner_size([init_w, init_h])
-        .with_min_inner_size([640.0, 440.0]);
+        .with_min_inner_size([680.0, 460.0]);
 
     let options = eframe::NativeOptions {
         viewport,
