@@ -17,14 +17,15 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 
-// Gemini 桌面端精准色板
-const GEMINI_SIDEBAR: Color32 = Color32::from_rgb(30, 31, 32); // #1e1f20 左侧哑光深灰栏
-const GEMINI_CAPSULE: Color32 = Color32::from_rgb(30, 31, 32); // #1e1f20 居中悬浮胶囊
-const GEMINI_CARD: Color32 = Color32::from_rgba_premultiplied(28, 29, 32, 236); // 微透深灰悬浮卡
-const GEMINI_SURFACE_DEEP: Color32 = Color32::from_rgb(19, 19, 20); // #131314 深槽/激活底
-const GEMINI_CHIP: Color32 = Color32::from_rgb(43, 44, 47); // #2b2c2f 胶囊内嵌按钮底
-const GEMINI_BORDER: Color32 = Color32::from_rgb(51, 53, 56); // #333538 细边框
-const GEMINI_DIVIDER: Color32 = Color32::from_rgb(42, 43, 46);
+// Gemini 桌面端 + 烟熏毛玻璃半透色板（premultiplied alpha）
+const GEMINI_SIDEBAR: Color32 = Color32::from_rgba_premultiplied(21, 22, 23, 178); // 磨砂深灰侧边栏
+const GEMINI_CAPSULE: Color32 = Color32::from_rgba_premultiplied(24, 25, 27, 198); // 磨砂悬浮胶囊
+const GEMINI_CARD: Color32 = Color32::from_rgba_premultiplied(22, 23, 26, 176); // 磨砂悬浮卡片
+const GEMINI_BOTTOM: Color32 = Color32::from_rgba_premultiplied(20, 21, 24, 186); // 磨砂底栏
+const GEMINI_SURFACE_DEEP: Color32 = Color32::from_rgba_premultiplied(14, 14, 16, 180);
+const GEMINI_CHIP: Color32 = Color32::from_rgba_premultiplied(40, 42, 46, 195);
+const GEMINI_BORDER: Color32 = Color32::from_rgba_premultiplied(64, 68, 78, 95); // 柔和玻璃亮边
+const GEMINI_DIVIDER: Color32 = Color32::from_rgba_premultiplied(56, 60, 70, 80);
 const GEMINI_TEXT: Color32 = Color32::from_rgb(227, 227, 227); // #e3e3e3 主白字
 const GEMINI_MUTED: Color32 = Color32::from_rgb(154, 160, 166); // #9aa0a6 次级灰字
 const GEMINI_BLUE: Color32 = Color32::from_rgb(168, 199, 250); // #a8c7fa Gemini 淡蓝主强调
@@ -429,6 +430,10 @@ impl InstallerApp {
 }
 
 impl eframe::App for InstallerApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        egui::Rgba::TRANSPARENT.to_array()
+    }
+
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         #[cfg(target_os = "windows")]
         let phys =
@@ -455,11 +460,11 @@ impl eframe::App for InstallerApp {
             ctx.set_zoom_factor(self.ui_zoom);
         }
 
-        // 首帧设置 Gemini #1e1f20 深灰标题栏
+        // 首帧开启 Windows 11 暗色原生 Acrylic 毛玻璃
         if !self.titlebar_applied {
             #[cfg(target_os = "windows")]
             {
-                if crate::model::win_pos::apply_gemini_titlebar(&self.window_title) {
+                if crate::model::win_pos::apply_gemini_frosted_glass(&self.window_title) {
                     self.titlebar_applied = true;
                 }
             }
@@ -515,19 +520,18 @@ impl eframe::App for InstallerApp {
                 self.render_sidebar(ui, is_busy);
             });
 
-        // 2. 右侧主工作区（深靛紫极光渐变背景 + Gemini 悬浮胶囊 + 软件列表 + 底部栏）
+        // 2. 右侧主工作区（透明底 + 半透深靛紫极光叠加在 Windows 原生毛玻璃之上）
         egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(Color32::from_rgb(10, 10, 17)))
+            .frame(egui::Frame::NONE.fill(Color32::TRANSPARENT))
             .show(ctx, |ui| {
-                // 在整个右侧画布铺满平滑的深靛紫极光背景纹理
                 let full_rect = ui.max_rect();
                 egui::Image::new((self.nebula_bg.id(), full_rect.size())).paint_at(ui, full_rect);
 
-                // 底部悬浮状态与一键操作栏
+                // 底部磨砂状态与一键操作栏
                 egui::TopBottomPanel::bottom("gemini_bottom")
                     .frame(
                         egui::Frame::NONE
-                            .fill(Color32::from_rgba_premultiplied(24, 25, 28, 232))
+                            .fill(GEMINI_BOTTOM)
                             .inner_margin(Margin::symmetric(24, 12))
                             .stroke(Stroke::new(1.0_f32, GEMINI_DIVIDER)),
                     )
@@ -1550,7 +1554,7 @@ fn setup_chinese_fonts(ctx: &egui::Context) {
 
 fn configure_gemini_style(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::dark();
-    visuals.panel_fill = GEMINI_SIDEBAR;
+    visuals.panel_fill = Color32::TRANSPARENT;
     visuals.window_fill = GEMINI_CAPSULE;
     visuals.extreme_bg_color = GEMINI_SURFACE_DEEP;
     visuals.faint_bg_color = GEMINI_CHIP;

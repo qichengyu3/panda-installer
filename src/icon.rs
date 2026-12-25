@@ -61,7 +61,8 @@ pub fn load_gemini_nebula_texture(ctx: &egui::Context) -> egui::TextureHandle {
             pixels.push(r.clamp(0.0, 255.0) as u8);
             pixels.push(g.clamp(0.0, 255.0) as u8);
             pixels.push(b.clamp(0.0, 255.0) as u8);
-            pixels.push(255u8);
+            // 半透明叠加在 Windows 原生 Acrylic 毛玻璃之上，既保留靛紫极光又透出磨砂桌面
+            pixels.push(158u8);
         }
     }
 
