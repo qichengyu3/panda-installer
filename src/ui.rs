@@ -78,6 +78,8 @@ pub struct InstallerApp {
     extract_worker: Option<ExtractHandle>,
     total_to_extract: usize,
     extracted_count: usize,
+    current_extract_frac: f32,
+    current_extract_detail: String,
 
     // 共用状态
     ui_zoom: f32,
@@ -124,6 +126,8 @@ impl InstallerApp {
             extract_worker: None,
             total_to_extract: 0,
             extracted_count: 0,
+            current_extract_frac: 0.0,
+            current_extract_detail: String::new(),
 
             logs: Vec::new(),
             toast_msg: None,
@@ -272,6 +276,8 @@ impl InstallerApp {
 
         self.total_to_extract = selected.len();
         self.extracted_count = 0;
+        self.current_extract_frac = 0.0;
+        self.current_extract_detail.clear();
         self.toast_msg = Some("正在把选中的软件提取到软件包目录...".to_string());
         self.show_logs = true;
 
@@ -359,6 +365,7 @@ impl InstallerApp {
                         );
                         if is_done {
                             self.extracted_count += 1;
+                            self.current_extract_frac = 0.0;
                         }
                         if let Some(it) = self.desktop_items.iter_mut().find(|i| i.id == id) {
                             if matches!(status, ExtractStatus::Done) {
@@ -367,12 +374,18 @@ impl InstallerApp {
                             it.status = status;
                         }
                     }
+                    ExtractEvent::Progress { item_frac, detail } => {
+                        self.current_extract_frac = item_frac;
+                        self.current_extract_detail = detail;
+                    }
                     ExtractEvent::Log(line) => self.logs.push(line),
                     ExtractEvent::Finished {
                         success,
                         failed,
                         skipped,
                     } => {
+                        self.current_extract_frac = 0.0;
+                        self.current_extract_detail.clear();
                         self.toast_msg = Some(format!(
                             "提取完成：成功 {} · 失败 {} · 跳过 {}（装机列表已同步更新）",
                             success, failed, skipped
@@ -812,6 +825,16 @@ impl InstallerApp {
                 )
             };
 
+            let bar_w = (ui.available_width() - 125.0).max(120.0);
+            ui.add(
+                egui::ProgressBar::new(progress)
+                    .desired_width(bar_w)
+                    .fill(BAMBOO_GREEN)
+                    .corner_radius(CornerRadius::same(8))
+                    .text(RichText::new(progress_text).size(11.5).color(PANDA_INK))
+                    .animate(is_running),
+            );
+
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let toggle_text = if self.show_logs { "收起日志" } else { "展开日志" };
                 if pill_button(ui, toggle_text, PANDA_BG, PANDA_MUTED).clicked() {
@@ -820,15 +843,6 @@ impl InstallerApp {
                 if self.show_logs && pill_button(ui, "清空", PANDA_BG, PANDA_MUTED).clicked() {
                     self.logs.clear();
                 }
-
-                ui.add_space(8.0);
-                ui.add(
-                    egui::ProgressBar::new(progress)
-                        .fill(BAMBOO_GREEN)
-                        .corner_radius(CornerRadius::same(10))
-                        .text(RichText::new(progress_text).size(12.0))
-                        .animate(is_running),
-                );
             });
         });
     }
@@ -873,11 +887,21 @@ impl InstallerApp {
             ui.add_space(12.0);
 
             let progress = if self.total_to_extract > 0 {
-                self.extracted_count as f32 / self.total_to_extract as f32
+                ((self.extracted_count as f32 + self.current_extract_frac)
+                    / self.total_to_extract as f32)
+                    .clamp(0.0, 1.0)
             } else {
                 0.0
             };
-            let progress_text = if self.total_to_extract > 0 {
+            let progress_text = if is_extracting && !self.current_extract_detail.is_empty() {
+                format!(
+                    "{}/{} · {} ({}%)",
+                    self.extracted_count + 1,
+                    self.total_to_extract,
+                    self.current_extract_detail,
+                    (progress * 100.0).round() as i32
+                )
+            } else if self.total_to_extract > 0 {
                 format!("已提取 {} / {}", self.extracted_count, self.total_to_extract)
             } else {
                 format!(
@@ -887,6 +911,16 @@ impl InstallerApp {
                 )
             };
 
+            let bar_w = (ui.available_width() - 125.0).max(120.0);
+            ui.add(
+                egui::ProgressBar::new(progress)
+                    .desired_width(bar_w)
+                    .fill(BAMBOO_GREEN)
+                    .corner_radius(CornerRadius::same(8))
+                    .text(RichText::new(progress_text).size(11.5).color(PANDA_INK))
+                    .animate(is_extracting),
+            );
+
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let toggle_text = if self.show_logs { "收起日志" } else { "展开日志" };
                 if pill_button(ui, toggle_text, PANDA_BG, PANDA_MUTED).clicked() {
@@ -895,15 +929,6 @@ impl InstallerApp {
                 if self.show_logs && pill_button(ui, "清空", PANDA_BG, PANDA_MUTED).clicked() {
                     self.logs.clear();
                 }
-
-                ui.add_space(8.0);
-                ui.add(
-                    egui::ProgressBar::new(progress)
-                        .fill(BAMBOO_GREEN)
-                        .corner_radius(CornerRadius::same(10))
-                        .text(RichText::new(progress_text).size(12.0))
-                        .animate(is_extracting),
-                );
             });
         });
     }
@@ -1208,12 +1233,21 @@ impl InstallerApp {
         if self.desktop_scan_rx.is_some() {
             ui.centered_and_justified(|ui| {
                 ui.vertical_centered(|ui| {
-                    draw_panda_avatar(ui, &self.panda_avatar, 72.0);
+                    draw_panda_avatar(ui, &self.panda_avatar, 68.0);
                     ui.add_space(10.0);
                     ui.label(
                         RichText::new("小熊猫正在翻看桌面快捷方式和安装包...")
-                            .size(15.0)
+                            .size(14.0)
                             .color(PANDA_INK),
+                    );
+                    ui.add_space(10.0);
+                    ui.add(
+                        egui::ProgressBar::new(0.6)
+                            .desired_width(240.0)
+                            .fill(BAMBOO_GREEN)
+                            .corner_radius(CornerRadius::same(8))
+                            .text(RichText::new("扫描中...").size(11.5).color(PANDA_INK))
+                            .animate(true),
                     );
                 });
             });

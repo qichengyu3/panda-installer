@@ -117,6 +117,7 @@ impl DesktopCandidate {
 #[derive(Debug, Clone)]
 pub enum ExtractEvent {
     Status { id: String, status: ExtractStatus },
+    Progress { item_frac: f32, detail: String },
     Log(String),
     Finished { success: usize, failed: usize, skipped: usize },
 }
@@ -442,13 +443,25 @@ pub fn start_extract_queue(
             let dest_path = dest_dir.join(&out_name);
 
             let res = match &item.kind {
-                DesktopSourceKind::InstallerFile { .. } => {
-                    extract_installer_file(&item.source_path, &dest_path, move_installers, &tx)
-                }
+                DesktopSourceKind::InstallerFile { .. } => extract_installer_file(
+                    &item.source_path,
+                    &dest_path,
+                    item.size_bytes,
+                    move_installers,
+                    &stop_flag,
+                    &tx,
+                ),
                 DesktopSourceKind::ShortcutAppDir {
                     app_dir,
                     main_exe_rel,
-                } => pack_dir_to_zip(app_dir, main_exe_rel, &dest_path, &stop_flag, &tx),
+                } => pack_dir_to_zip(
+                    app_dir,
+                    main_exe_rel,
+                    item.size_bytes,
+                    &dest_path,
+                    &stop_flag,
+                    &tx,
+                ),
                 DesktopSourceKind::ShortcutSingleExe => {
                     pack_single_exe_to_zip(&item.source_path, &dest_path, &tx)
                 }
@@ -504,30 +517,76 @@ pub fn start_extract_queue(
 fn extract_installer_file(
     src: &Path,
     dest: &Path,
+    total_bytes: u64,
     move_file: bool,
+    stop_flag: &Arc<AtomicBool>,
     tx: &Sender<ExtractEvent>,
 ) -> Result<(), String> {
     if src == dest {
         return Ok(());
     }
+    let fname = src
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_string();
     let verb = if move_file { "移动" } else { "复制" };
-    send_log(
-        tx,
-        format!("正在{}原安装包: {}", verb, src.file_name().unwrap_or_default().to_string_lossy()),
-    );
+    send_log(tx, format!("正在{}原安装包: {}", verb, fname));
+
+    if move_file && fs::rename(src, dest).is_ok() {
+        let _ = tx.send(ExtractEvent::Progress {
+            item_frac: 1.0,
+            detail: format!("已移动 {}", fname),
+        });
+        return Ok(());
+    }
+
+    // 分块 1MB 复制：支持实时进度条与随时取消
+    let mut reader = File::open(src).map_err(|e| format!("打开源文件失败: {}", e))?;
+    let mut writer = File::create(dest).map_err(|e| format!("创建目标文件失败: {}", e))?;
+    let mut buf = vec![0u8; 1024 * 1024];
+    let mut copied = 0u64;
+    let total = total_bytes.max(1);
+    let mut last_report = std::time::Instant::now();
+
+    loop {
+        if stop_flag.load(Ordering::SeqCst) {
+            return Err("__STOPPED__".to_string());
+        }
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| format!("读取源文件失败: {}", e))?;
+        if n == 0 {
+            break;
+        }
+        writer
+            .write_all(&buf[..n])
+            .map_err(|e| format!("写入目标文件失败: {}", e))?;
+        copied += n as u64;
+
+        if last_report.elapsed().as_millis() >= 100 || copied >= total {
+            let frac = (copied as f32 / total as f32).clamp(0.0, 1.0);
+            let _ = tx.send(ExtractEvent::Progress {
+                item_frac: frac,
+                detail: format!(
+                    "{} {} ({:.1}/{:.1} MB)",
+                    verb,
+                    fname,
+                    copied as f64 / (1024.0 * 1024.0),
+                    total as f64 / (1024.0 * 1024.0)
+                ),
+            });
+            last_report = std::time::Instant::now();
+        }
+    }
+
+    drop(writer);
+    drop(reader);
 
     if move_file {
-        if fs::rename(src, dest).is_ok() {
-            return Ok(());
-        }
-        // 跨盘符移动：先复制再删除源文件
-        fs::copy(src, dest).map_err(|e| format!("复制文件失败: {}", e))?;
         fs::remove_file(src).map_err(|e| format!("已复制到软件包，但删除原文件失败: {}", e))?;
-        Ok(())
-    } else {
-        fs::copy(src, dest).map_err(|e| format!("复制文件失败: {}", e))?;
-        Ok(())
     }
+    Ok(())
 }
 
 fn pack_single_exe_to_zip(
@@ -569,10 +628,16 @@ fn pack_single_exe_to_zip(
 fn pack_dir_to_zip(
     app_dir: &Path,
     main_exe_rel: &str,
+    estimated_total_bytes: u64,
     dest_zip: &Path,
     stop_flag: &Arc<AtomicBool>,
     tx: &Sender<ExtractEvent>,
 ) -> Result<(), String> {
+    let dir_name = app_dir
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_string();
     send_log(
         tx,
         format!("正在将目录打包为 ZIP: {}", app_dir.display()),
@@ -580,10 +645,10 @@ fn pack_dir_to_zip(
 
     let out_file = File::create(dest_zip).map_err(|e| format!("创建 ZIP 失败: {}", e))?;
     let mut zip_writer = zip::ZipWriter::new(out_file);
-    // 使用 Stored 或轻量 Deflated：速度优先兼顾压缩率
+    // 使用轻量 Deflated(1)：大幅加快打包速度同时兼顾压缩率
     let file_opts = SimpleFileOptions::default()
         .compression_method(CompressionMethod::Deflated)
-        .compression_level(Some(3));
+        .compression_level(Some(1));
 
     // 写入主程序入口相对路径标记，方便重装解压时 100% 精准建桌面快捷方式
     zip_writer
@@ -594,8 +659,11 @@ fn pack_dir_to_zip(
         .map_err(|e| format!("写入入口标记失败: {}", e))?;
 
     let mut stack = vec![app_dir.to_path_buf()];
-    let mut buf = vec![0u8; 64 * 1024];
+    let mut buf = vec![0u8; 256 * 1024];
     let mut skipped_locked = 0usize;
+    let mut processed_bytes = 0u64;
+    let total_est = estimated_total_bytes.max(1);
+    let mut last_report = std::time::Instant::now();
 
     while let Some(dir) = stack.pop() {
         if stop_flag.load(Ordering::SeqCst) {
@@ -606,6 +674,13 @@ fn pack_dir_to_zip(
         };
         for entry in entries.flatten() {
             let path = entry.path();
+            if entry
+                .file_type()
+                .map(|t| t.is_symlink())
+                .unwrap_or(false)
+            {
+                continue;
+            }
             let file_name = entry.file_name().to_string_lossy().to_string();
             if path.is_dir() {
                 if should_skip_cache_dir(&file_name) {
@@ -621,7 +696,6 @@ fn pack_dir_to_zip(
             let rel_str = rel.to_string_lossy().replace('\\', "/");
 
             let Ok(mut f) = File::open(&path) else {
-                // 软件正在运行时个别锁定的日志/锁文件直接跳过，不阻塞整包提取
                 skipped_locked += 1;
                 continue;
             };
@@ -640,6 +714,19 @@ fn pack_dir_to_zip(
                         zip_writer
                             .write_all(&buf[..n])
                             .map_err(|e| format!("写入 ZIP 数据失败: {}", e))?;
+                        processed_bytes += n as u64;
+                        if last_report.elapsed().as_millis() >= 120 {
+                            let frac = (processed_bytes as f32 / total_est as f32).clamp(0.0, 0.99);
+                            let _ = tx.send(ExtractEvent::Progress {
+                                item_frac: frac,
+                                detail: format!(
+                                    "打包 {} ({:.1} MB)",
+                                    dir_name,
+                                    processed_bytes as f64 / (1024.0 * 1024.0)
+                                ),
+                            });
+                            last_report = std::time::Instant::now();
+                        }
                     }
                     Err(_) => {
                         skipped_locked += 1;
@@ -858,13 +945,18 @@ fn should_skip_cache_dir(dir_name: &str) -> bool {
 }
 
 fn estimate_dir_size(root: &Path, cap_bytes: u64) -> (u64, bool) {
+    const MAX_FILES_PROBE: usize = 1500;
     let mut total = 0u64;
+    let mut seen_files = 0usize;
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
         };
         for entry in entries.flatten() {
+            if entry.file_type().map(|t| t.is_symlink()).unwrap_or(false) {
+                continue;
+            }
             let path = entry.path();
             if path.is_dir() {
                 if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
@@ -875,8 +967,9 @@ fn estimate_dir_size(root: &Path, cap_bytes: u64) -> (u64, bool) {
                 stack.push(path);
             } else if let Ok(meta) = entry.metadata() {
                 total = total.saturating_add(meta.len());
-                if total >= cap_bytes {
-                    return (cap_bytes, true);
+                seen_files += 1;
+                if total >= cap_bytes || seen_files >= MAX_FILES_PROBE {
+                    return (total.min(cap_bytes), true);
                 }
             }
         }
