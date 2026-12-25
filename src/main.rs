@@ -31,7 +31,7 @@ fn main() -> eframe::Result<()> {
             Some((st.phys_x, st.phys_y)),
         )
     } else {
-        (840.0, 560.0, 0.92, None)
+        (1100.0, 730.0, 0.92, None)
     };
 
     let viewport = egui::ViewportBuilder::default()

@@ -157,7 +157,7 @@ impl InstallerApp {
             pending_restore_pos,
             last_phys_pos: None,
             last_logical_size: None,
-            preferred_logical_size: [840.0, 560.0],
+            preferred_logical_size: [1100.0, 730.0],
             last_window_dpi: None,
             pending_dpi_refit: false,
             ui_zoom: initial_zoom,
@@ -706,13 +706,13 @@ impl InstallerApp {
                 .clicked()
                 {
                     self.ui_zoom = 0.92;
-                    self.preferred_logical_size = [840.0, 560.0];
+                    self.preferred_logical_size = [1100.0, 730.0];
                     #[cfg(target_os = "windows")]
                     {
                         let _ = crate::model::win_pos::fit_window_to_current_monitor(
                             &self.window_title,
-                            840.0,
-                            560.0,
+                            1100.0,
+                            730.0,
                         );
                     }
                 }
