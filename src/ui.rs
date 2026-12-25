@@ -33,7 +33,6 @@ const GEMINI_TEXT: Color32 = Color32::from_rgb(227, 227, 227); // #e3e3e3 主白
 const GEMINI_MUTED: Color32 = Color32::from_rgb(154, 160, 166); // #9aa0a6 次级灰字
 const GEMINI_BLUE: Color32 = Color32::from_rgb(168, 199, 250); // #a8c7fa Gemini 淡蓝主强调
 const GEMINI_BLUE_INK: Color32 = Color32::from_rgb(11, 16, 28); // 淡蓝按钮深墨字
-const GEMINI_INDIGO: Color32 = Color32::from_rgb(118, 134, 245); // 极光靛蓝进度条
 const GEMINI_GREEN: Color32 = Color32::from_rgb(129, 201, 149); // 柔和成功绿
 const GEMINI_AMBER: Color32 = Color32::from_rgb(253, 214, 99); // 柔和提示黄
 const GEMINI_RED: Color32 = Color32::from_rgb(242, 139, 130); // 柔和错误红
@@ -1308,26 +1307,28 @@ impl InstallerApp {
     fn render_desktop_extract_list(&mut self, ui: &mut egui::Ui, is_busy: bool) {
         if self.desktop_scan_rx.is_some() {
             ui.centered_and_justified(|ui| {
-                ui.vertical_centered(|ui| {
-                    ui.add(egui::Image::new((
-                        self.panda_avatar.id(),
-                        Vec2::splat(64.0),
-                    )));
-                    ui.add_space(12.0);
-                    ui.label(
-                        RichText::new("正在扫描桌面软件与安装包...")
-                            .size(14.5)
-                            .color(GEMINI_TEXT),
-                    );
-                    ui.add_space(10.0);
-                    ui.add(
-                        egui::ProgressBar::new(0.6)
-                            .desired_width(220.0)
-                            .fill(GEMINI_INDIGO)
-                            .corner_radius(CornerRadius::same(99))
-                            .animate(true),
-                    );
-                });
+                egui::Frame::NONE
+                    .fill(GEMINI_CAPSULE)
+                    .corner_radius(CornerRadius::same(22))
+                    .stroke(Stroke::new(1.0_f32, GEMINI_BORDER))
+                    .inner_margin(Margin::symmetric(36, 28))
+                    .show(ui, |ui| {
+                        ui.vertical_centered(|ui| {
+                            ui.add(egui::Image::new((
+                                self.panda_avatar.id(),
+                                Vec2::splat(64.0),
+                            )));
+                            ui.add_space(12.0);
+                            ui.label(
+                                RichText::new("正在扫描桌面软件与安装包...")
+                                    .size(15.0)
+                                    .strong()
+                                    .color(GEMINI_TEXT),
+                            );
+                            ui.add_space(12.0);
+                            aurora_progress_bar(ui, 1.0, 260.0, "正在解析快捷方式与版本号...", true);
+                        });
+                    });
             });
             return;
         }
