@@ -1,0 +1,841 @@
+use chrono::Local;
+use serde::Deserialize;
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
+use std::thread;
+use zip::write::SimpleFileOptions;
+use zip::CompressionMethod;
+
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
+
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// 写入 ZIP 根目录的入口标记文件，重装解压时据此精准创建桌面快捷方式
+pub const PANDA_MAIN_MARKER: &str = ".panda-main.txt";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DesktopSourceKind {
+    /// 桌面/下载目录里原本就是安装包 (.exe / .msi / .zip)
+    InstallerFile { ext: String },
+    /// 桌面 .lnk 指向一个独立软件目录，可打包成 .zip 提取
+    ShortcutAppDir {
+        app_dir: PathBuf,
+        main_exe_rel: String,
+    },
+    /// 桌面 .lnk 指向公共目录/盘符根目录下的单个 .exe（仅打包该单文件）
+    ShortcutSingleExe,
+}
+
+impl DesktopSourceKind {
+    pub fn badge_label(&self) -> String {
+        match self {
+            DesktopSourceKind::InstallerFile { ext } => {
+                format!("原安装包 (.{})", ext.to_ascii_lowercase())
+            }
+            DesktopSourceKind::ShortcutAppDir { .. } => "快捷方式 -> 打ZIP".to_string(),
+            DesktopSourceKind::ShortcutSingleExe => "快捷方式 (单文件)".to_string(),
+        }
+    }
+
+    pub fn is_direct_installer(&self) -> bool {
+        matches!(self, DesktopSourceKind::InstallerFile { .. })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExtractStatus {
+    Pending,
+    Extracting,
+    Done,
+    AlreadyExists,
+    Skipped,
+    Failed(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct DesktopCandidate {
+    pub id: String,
+    pub name: String,
+    pub source_path: PathBuf,
+    pub source_location: String,
+    pub kind: DesktopSourceKind,
+    pub size_bytes: u64,
+    pub size_capped: bool,
+    pub warning: Option<String>,
+    pub selected: bool,
+    pub status: ExtractStatus,
+}
+
+impl DesktopCandidate {
+    pub fn size_display(&self) -> String {
+        const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+        const MB: f64 = 1024.0 * 1024.0;
+        const KB: f64 = 1024.0;
+        let b = self.size_bytes as f64;
+        let prefix = if self.size_capped { ">" } else { "" };
+        if b >= GB {
+            format!("{}{:.2} GB", prefix, b / GB)
+        } else if b >= MB {
+            format!("{}{:.1} MB", prefix, b / MB)
+        } else if b >= KB {
+            format!("{}{:.0} KB", prefix, b / KB)
+        } else {
+            format!("{}{} B", prefix, self.size_bytes)
+        }
+    }
+
+    pub fn output_filename(&self) -> String {
+        match &self.kind {
+            DesktopSourceKind::InstallerFile { .. } => self
+                .source_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("package.exe")
+                .to_string(),
+            DesktopSourceKind::ShortcutAppDir { .. } | DesktopSourceKind::ShortcutSingleExe => {
+                format!("{}.zip", sanitize_filename(&self.name))
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum ExtractEvent {
+    Status { id: String, status: ExtractStatus },
+    Log(String),
+    Finished { success: usize, failed: usize, skipped: usize },
+}
+
+pub struct ExtractHandle {
+    pub rx: Receiver<ExtractEvent>,
+    pub stop_all: Arc<AtomicBool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawShortcut {
+    name: String,
+    target: String,
+    location: String,
+}
+
+/// 扫描桌面（当前用户桌面 + 公共桌面）以及可选的下载目录
+pub fn scan_desktop_candidates(
+    include_installers: bool,
+    include_shortcuts: bool,
+    include_downloads: bool,
+    existing_package_names: &HashSet<String>,
+) -> Vec<DesktopCandidate> {
+    let mut results = Vec::new();
+    let mut seen_keys: HashSet<String> = HashSet::new();
+
+    let (user_desktop, public_desktop, downloads_dir) = resolve_windows_known_dirs();
+
+    // 1. 扫描直接放在桌面 / 下载目录的安装包 (.exe / .msi / .zip)
+    if include_installers {
+        let mut scan_roots: Vec<(PathBuf, &str)> = Vec::new();
+        if let Some(ref d) = user_desktop {
+            scan_roots.push((d.clone(), "用户桌面"));
+        }
+        if let Some(ref d) = public_desktop {
+            if user_desktop.as_ref() != Some(d) {
+                scan_roots.push((d.clone(), "公共桌面"));
+            }
+        }
+        if include_downloads {
+            if let Some(ref d) = downloads_dir {
+                scan_roots.push((d.clone(), "下载目录"));
+            }
+        }
+
+        for (dir, loc_label) in scan_roots {
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let Some(ext) = path.extension().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                let ext_lower = ext.to_ascii_lowercase();
+                if !matches!(ext_lower.as_str(), "exe" | "msi" | "zip") {
+                    continue;
+                }
+                let file_name = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default()
+                    .to_string();
+                if file_name.contains("熊猫装机盒") || file_name.eq_ignore_ascii_case("win-installer.exe")
+                {
+                    continue;
+                }
+
+                let key = path.display().to_string().to_lowercase();
+                if !seen_keys.insert(key.clone()) {
+                    continue;
+                }
+
+                let stem = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&file_name)
+                    .to_string();
+                let size_bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                let already = existing_package_names.contains(&file_name.to_lowercase());
+
+                let warning = if size_bytes > 1024 * 1024 * 1024 {
+                    Some("体积超过 1 GB，提取耗时稍长".to_string())
+                } else {
+                    None
+                };
+
+                results.push(DesktopCandidate {
+                    id: key,
+                    name: stem,
+                    source_path: path,
+                    source_location: loc_label.to_string(),
+                    kind: DesktopSourceKind::InstallerFile { ext: ext_lower },
+                    size_bytes,
+                    size_capped: false,
+                    warning,
+                    selected: false,
+                    status: if already {
+                        ExtractStatus::AlreadyExists
+                    } else {
+                        ExtractStatus::Pending
+                    },
+                });
+            }
+        }
+    }
+
+    // 2. 扫描桌面快捷方式 (.lnk) 对应的真实软件程序
+    if include_shortcuts {
+        let raw_shortcuts = enumerate_desktop_shortcuts();
+        for sc in raw_shortcuts {
+            let target_path = PathBuf::from(sc.target.trim());
+            if !target_path.is_file() {
+                continue;
+            }
+            let is_exe = target_path
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|e| e.eq_ignore_ascii_case("exe"))
+                .unwrap_or(false);
+            if !is_exe {
+                continue;
+            }
+            if is_system_binary(&target_path) {
+                continue;
+            }
+            if sc.name.contains("熊猫装机盒") {
+                continue;
+            }
+
+            let target_key = format!("lnk:{}", target_path.display().to_string().to_lowercase());
+            if !seen_keys.insert(target_key.clone()) {
+                continue;
+            }
+
+            let out_zip = format!("{}.zip", sanitize_filename(&sc.name)).to_lowercase();
+            let already = existing_package_names.contains(&out_zip);
+
+            if let Some((app_dir, main_rel)) = resolve_safe_app_dir(&target_path) {
+                // 扫描目录体积（上限 1.2GB 截断，保证瞬间响应不卡顿）
+                let cap_bytes = 1200 * 1024 * 1024;
+                let (size_bytes, capped) = estimate_dir_size(&app_dir, cap_bytes);
+
+                let in_program_files = {
+                    let p_low = app_dir.display().to_string().to_lowercase();
+                    p_low.contains("\\program files")
+                };
+
+                let warning = if capped {
+                    Some("目录超过 1.2 GB，建议改用官方原安装包".to_string())
+                } else if in_program_files {
+                    Some("位于 Program Files，若依赖系统服务/注册表建议用原安装包".to_string())
+                } else if size_bytes > 500 * 1024 * 1024 {
+                    Some("目录较大 (>500MB)，打包需要一点时间".to_string())
+                } else {
+                    None
+                };
+
+                results.push(DesktopCandidate {
+                    id: target_key,
+                    name: sc.name,
+                    source_path: target_path,
+                    source_location: sc.location,
+                    kind: DesktopSourceKind::ShortcutAppDir {
+                        app_dir,
+                        main_exe_rel: main_rel,
+                    },
+                    size_bytes,
+                    size_capped: capped,
+                    warning,
+                    selected: false,
+                    status: if already {
+                        ExtractStatus::AlreadyExists
+                    } else {
+                        ExtractStatus::Pending
+                    },
+                });
+            } else {
+                // 位于公共目录或盘符根目录（如 E:\vmware.exe、D:\apps\QQ.exe），防止误打包整个盘
+                let size_bytes = fs::metadata(&target_path).map(|m| m.len()).unwrap_or(0);
+                results.push(DesktopCandidate {
+                    id: target_key,
+                    name: sc.name,
+                    source_path: target_path,
+                    source_location: sc.location,
+                    kind: DesktopSourceKind::ShortcutSingleExe,
+                    size_bytes,
+                    size_capped: false,
+                    warning: Some("位于盘符/公共根目录，仅打包单文件；若非单文件软件请用原安装包".to_string()),
+                    selected: false,
+                    status: if already {
+                        ExtractStatus::AlreadyExists
+                    } else {
+                        ExtractStatus::Pending
+                    },
+                });
+            }
+        }
+    }
+
+    // 排序：原安装包优先，再按名称排
+    results.sort_by(|a, b| {
+        b.kind
+            .is_direct_installer()
+            .cmp(&a.kind.is_direct_installer())
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+
+    results
+}
+
+/// 启动后台提取队列（复制/移动安装包，或把软件目录打包成 .zip 放入 packages/）
+pub fn start_extract_queue(
+    items: Vec<DesktopCandidate>,
+    packages_dir: PathBuf,
+    category_subdir: String,
+    move_installers: bool,
+) -> ExtractHandle {
+    let (tx, rx) = mpsc::channel();
+    let stop_all = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop_all);
+
+    thread::spawn(move || {
+        let mut success = 0usize;
+        let mut failed = 0usize;
+        let mut skipped = 0usize;
+
+        let dest_dir = if category_subdir.trim().is_empty() {
+            packages_dir.clone()
+        } else {
+            packages_dir.join(sanitize_filename(category_subdir.trim()))
+        };
+
+        if let Err(e) = fs::create_dir_all(&dest_dir) {
+            send_log(&tx, format!("无法创建目标目录 {}: {}", dest_dir.display(), e));
+            let _ = tx.send(ExtractEvent::Finished {
+                success: 0,
+                failed: items.len(),
+                skipped: 0,
+            });
+            return;
+        }
+
+        send_log(
+            &tx,
+            format!(
+                "开始提取共 {} 项到: {}",
+                items.len(),
+                dest_dir.display()
+            ),
+        );
+
+        for item in items {
+            if stop_flag.load(Ordering::SeqCst) {
+                let _ = tx.send(ExtractEvent::Status {
+                    id: item.id,
+                    status: ExtractStatus::Skipped,
+                });
+                skipped += 1;
+                continue;
+            }
+
+            let _ = tx.send(ExtractEvent::Status {
+                id: item.id.clone(),
+                status: ExtractStatus::Extracting,
+            });
+
+            let out_name = item.output_filename();
+            let dest_path = dest_dir.join(&out_name);
+
+            let res = match &item.kind {
+                DesktopSourceKind::InstallerFile { .. } => {
+                    extract_installer_file(&item.source_path, &dest_path, move_installers, &tx)
+                }
+                DesktopSourceKind::ShortcutAppDir {
+                    app_dir,
+                    main_exe_rel,
+                } => pack_dir_to_zip(app_dir, main_exe_rel, &dest_path, &stop_flag, &tx),
+                DesktopSourceKind::ShortcutSingleExe => {
+                    pack_single_exe_to_zip(&item.source_path, &dest_path, &tx)
+                }
+            };
+
+            match res {
+                Ok(()) => {
+                    success += 1;
+                    send_log(&tx, format!("[{}] 提取成功 -> {}", item.name, out_name));
+                    let _ = tx.send(ExtractEvent::Status {
+                        id: item.id,
+                        status: ExtractStatus::Done,
+                    });
+                }
+                Err(e) if e == "__STOPPED__" => {
+                    skipped += 1;
+                    let _ = fs::remove_file(&dest_path);
+                    send_log(&tx, format!("[{}] 已取消提取", item.name));
+                    let _ = tx.send(ExtractEvent::Status {
+                        id: item.id,
+                        status: ExtractStatus::Skipped,
+                    });
+                }
+                Err(e) => {
+                    failed += 1;
+                    let _ = fs::remove_file(&dest_path);
+                    send_log(&tx, format!("[{}] 提取失败: {}", item.name, e));
+                    let _ = tx.send(ExtractEvent::Status {
+                        id: item.id,
+                        status: ExtractStatus::Failed(e),
+                    });
+                }
+            }
+        }
+
+        send_log(
+            &tx,
+            format!(
+                "提取结束：成功 {}，失败 {}，跳过 {}",
+                success, failed, skipped
+            ),
+        );
+        let _ = tx.send(ExtractEvent::Finished {
+            success,
+            failed,
+            skipped,
+        });
+    });
+
+    ExtractHandle { rx, stop_all }
+}
+
+fn extract_installer_file(
+    src: &Path,
+    dest: &Path,
+    move_file: bool,
+    tx: &Sender<ExtractEvent>,
+) -> Result<(), String> {
+    if src == dest {
+        return Ok(());
+    }
+    let verb = if move_file { "移动" } else { "复制" };
+    send_log(
+        tx,
+        format!("正在{}原安装包: {}", verb, src.file_name().unwrap_or_default().to_string_lossy()),
+    );
+
+    if move_file {
+        if fs::rename(src, dest).is_ok() {
+            return Ok(());
+        }
+        // 跨盘符移动：先复制再删除源文件
+        fs::copy(src, dest).map_err(|e| format!("复制文件失败: {}", e))?;
+        fs::remove_file(src).map_err(|e| format!("已复制到软件包，但删除原文件失败: {}", e))?;
+        Ok(())
+    } else {
+        fs::copy(src, dest).map_err(|e| format!("复制文件失败: {}", e))?;
+        Ok(())
+    }
+}
+
+fn pack_single_exe_to_zip(
+    exe_path: &Path,
+    dest_zip: &Path,
+    tx: &Sender<ExtractEvent>,
+) -> Result<(), String> {
+    let exe_name = exe_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| "无法读取文件名".to_string())?;
+    send_log(tx, format!("正在打包单文件绿色包: {}", exe_name));
+
+    let out_file = File::create(dest_zip).map_err(|e| format!("创建 ZIP 失败: {}", e))?;
+    let mut zip_writer = zip::ZipWriter::new(out_file);
+    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+    // 写入入口标记
+    zip_writer
+        .start_file(PANDA_MAIN_MARKER, options)
+        .map_err(|e| format!("写入入口标记失败: {}", e))?;
+    zip_writer
+        .write_all(exe_name.as_bytes())
+        .map_err(|e| format!("写入入口标记失败: {}", e))?;
+
+    // 写入单文件 exe
+    zip_writer
+        .start_file(exe_name, options)
+        .map_err(|e| format!("写入 ZIP 条目失败: {}", e))?;
+    let mut f = File::open(exe_path).map_err(|e| format!("读取源文件失败: {}", e))?;
+    io::copy(&mut f, &mut zip_writer).map_err(|e| format!("压缩写入失败: {}", e))?;
+
+    zip_writer
+        .finish()
+        .map_err(|e| format!("完成 ZIP 封装失败: {}", e))?;
+    Ok(())
+}
+
+fn pack_dir_to_zip(
+    app_dir: &Path,
+    main_exe_rel: &str,
+    dest_zip: &Path,
+    stop_flag: &Arc<AtomicBool>,
+    tx: &Sender<ExtractEvent>,
+) -> Result<(), String> {
+    send_log(
+        tx,
+        format!("正在将目录打包为 ZIP: {}", app_dir.display()),
+    );
+
+    let out_file = File::create(dest_zip).map_err(|e| format!("创建 ZIP 失败: {}", e))?;
+    let mut zip_writer = zip::ZipWriter::new(out_file);
+    // 使用 Stored 或轻量 Deflated：速度优先兼顾压缩率
+    let file_opts = SimpleFileOptions::default()
+        .compression_method(CompressionMethod::Deflated)
+        .compression_level(Some(3));
+
+    // 写入主程序入口相对路径标记，方便重装解压时 100% 精准建桌面快捷方式
+    zip_writer
+        .start_file(PANDA_MAIN_MARKER, file_opts)
+        .map_err(|e| format!("写入入口标记失败: {}", e))?;
+    zip_writer
+        .write_all(main_exe_rel.as_bytes())
+        .map_err(|e| format!("写入入口标记失败: {}", e))?;
+
+    let mut stack = vec![app_dir.to_path_buf()];
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut skipped_locked = 0usize;
+
+    while let Some(dir) = stack.pop() {
+        if stop_flag.load(Ordering::SeqCst) {
+            return Err("__STOPPED__".to_string());
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let file_name = entry.file_name().to_string_lossy().to_string();
+            if path.is_dir() {
+                if should_skip_cache_dir(&file_name) {
+                    continue;
+                }
+                stack.push(path);
+                continue;
+            }
+
+            let Ok(rel) = path.strip_prefix(app_dir) else {
+                continue;
+            };
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+
+            let Ok(mut f) = File::open(&path) else {
+                // 软件正在运行时个别锁定的日志/锁文件直接跳过，不阻塞整包提取
+                skipped_locked += 1;
+                continue;
+            };
+
+            zip_writer
+                .start_file(&rel_str, file_opts)
+                .map_err(|e| format!("添加 ZIP 文件失败 ({}): {}", rel_str, e))?;
+
+            loop {
+                if stop_flag.load(Ordering::SeqCst) {
+                    return Err("__STOPPED__".to_string());
+                }
+                match f.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        zip_writer
+                            .write_all(&buf[..n])
+                            .map_err(|e| format!("写入 ZIP 数据失败: {}", e))?;
+                    }
+                    Err(_) => {
+                        skipped_locked += 1;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    zip_writer
+        .finish()
+        .map_err(|e| format!("封包完成失败: {}", e))?;
+
+    if skipped_locked > 0 {
+        send_log(
+            tx,
+            format!("提示：跳过了 {} 个正在被占用/锁定的运行中文件", skipped_locked),
+        );
+    }
+    Ok(())
+}
+
+/// 解析用户桌面、公共桌面、下载目录
+fn resolve_windows_known_dirs() -> (Option<PathBuf>, Option<PathBuf>, Option<PathBuf>) {
+    let user_profile = std::env::var("USERPROFILE").ok().map(PathBuf::from);
+    let public_profile = std::env::var("PUBLIC")
+        .ok()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Users\Public"));
+
+    let user_desktop = user_profile
+        .as_ref()
+        .map(|p| p.join("Desktop"))
+        .filter(|p| p.exists());
+    let downloads = user_profile
+        .as_ref()
+        .map(|p| p.join("Downloads"))
+        .filter(|p| p.exists());
+    let public_desktop = Some(public_profile.join("Desktop")).filter(|p| p.exists());
+
+    (user_desktop, public_desktop, downloads)
+}
+
+/// 一次性调用 PowerShell COM 枚举用户桌面 + 公共桌面的所有 .lnk 快捷方式
+fn enumerate_desktop_shortcuts() -> Vec<RawShortcut> {
+    let script = r#"
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$ws = New-Object -ComObject WScript.Shell
+$pairs = @(
+  @{ Path = [Environment]::GetFolderPath('Desktop'); Label = '用户桌面' },
+  @{ Path = [Environment]::GetFolderPath('CommonDesktopDirectory'); Label = '公共桌面' }
+)
+$out = @()
+$seenDir = @{}
+foreach ($p in $pairs) {
+  if ([string]::IsNullOrWhiteSpace($p.Path) -or $seenDir.ContainsKey($p.Path)) { continue }
+  $seenDir[$p.Path] = $true
+  Get-ChildItem -LiteralPath $p.Path -Filter '*.lnk' -File -ErrorAction SilentlyContinue | ForEach-Object {
+    try {
+      $sc = $ws.CreateShortcut($_.FullName)
+      if ($sc.TargetPath) {
+        $out += [PSCustomObject]@{
+          name = $_.BaseName
+          target = $sc.TargetPath
+          location = $p.Label
+        }
+      }
+    } catch {}
+  }
+}
+if ($out.Count -eq 0) { '[]' } else { $out | ConvertTo-Json -Compress -AsArray }
+"#;
+
+    // 兼容 Windows PowerShell 5.1（5.1 没有 ConvertTo-Json -AsArray）
+    let script_ps51 = script.replace("-Compress -AsArray", "-Compress");
+
+    let mut cmd = Command::new("powershell");
+    cmd.args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script_ps51]);
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let Ok(output) = cmd.output() else {
+        return Vec::new();
+    };
+    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if text.is_empty() || text == "[]" {
+        return Vec::new();
+    }
+
+    // PowerShell 5.1 单元素时输出对象而不是数组，这里做兼容解析
+    if text.starts_with('[') {
+        serde_json::from_str::<Vec<RawShortcut>>(&text).unwrap_or_default()
+    } else if text.starts_with('{') {
+        serde_json::from_str::<RawShortcut>(&text)
+            .map(|one| vec![one])
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    }
+}
+
+fn is_system_binary(path: &Path) -> bool {
+    let low = path.display().to_string().to_lowercase();
+    low.starts_with(r"c:\windows\") || low.contains(r"\windows\system32\")
+}
+
+/// 智能判断一个 .lnk 指向的 .exe 是否有安全、独立的软件根目录可打包
+fn resolve_safe_app_dir(exe_path: &Path) -> Option<(PathBuf, String)> {
+    let mut dir = exe_path.parent()?.to_path_buf();
+
+    // 若 exe 位于 bin / app / application / program / cam / nx_main 或纯版本号目录，尝试往上提一层到真实软件目录
+    if let Some(leaf) = dir.file_name().and_then(|s| s.to_str()) {
+        let leaf_low = leaf.to_ascii_lowercase();
+        let is_sub_bin = matches!(
+            leaf_low.as_str(),
+            "bin" | "app" | "application" | "program" | "cam" | "nx_main" | "lstyle"
+        ) || is_version_dir_name(&leaf_low);
+
+        if is_sub_bin {
+            if let Some(parent) = dir.parent() {
+                if !is_protected_shared_dir(parent) {
+                    dir = parent.to_path_buf();
+                }
+            }
+        }
+    }
+
+    if is_protected_shared_dir(&dir) {
+        return None;
+    }
+
+    let rel = exe_path
+        .strip_prefix(&dir)
+        .ok()?
+        .to_string_lossy()
+        .replace('\\', "/");
+
+    Some((dir, rel))
+}
+
+fn is_version_dir_name(s: &str) -> bool {
+    let trimmed = s.trim_start_matches('v');
+    !trimmed.is_empty()
+        && trimmed.contains('.')
+        && trimmed.chars().all(|c| c.is_ascii_digit() || c == '.')
+}
+
+/// 保护名单：绝不能把盘符根目录、系统目录、桌面或公共容器目录（如 D:\apps）整目录打包
+fn is_protected_shared_dir(dir: &Path) -> bool {
+    // 盘符根目录（如 C:\, D:\, E:\）
+    if dir.parent().is_none() {
+        return true;
+    }
+    let Some(name) = dir.file_name().and_then(|s| s.to_str()) else {
+        return true;
+    };
+    let low = name.to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "windows"
+            | "system32"
+            | "syswow64"
+            | "program files"
+            | "program files (x86)"
+            | "programdata"
+            | "users"
+            | "desktop"
+            | "downloads"
+            | "documents"
+            | "appdata"
+            | "local"
+            | "roaming"
+            | "programs"
+            | "apps"
+            | "software"
+            | "portableapps"
+            | "tools"
+            | "install"
+            | "games"
+            | "tencent"
+            | "google"
+            | "microsoft"
+    )
+}
+
+fn should_skip_cache_dir(dir_name: &str) -> bool {
+    let low = dir_name.to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "cache"
+            | "gpucache"
+            | "code cache"
+            | "dawncache"
+            | "dawngraphitecache"
+            | "dawnwebgpucache"
+            | "crashpad"
+            | "crashdumps"
+            | "logs"
+            | "log"
+            | "temp"
+            | "tmp"
+            | "service worker"
+            | "shadercache"
+    )
+}
+
+fn estimate_dir_size(root: &Path, cap_bytes: u64) -> (u64, bool) {
+    let mut total = 0u64;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+                    if should_skip_cache_dir(name) {
+                        continue;
+                    }
+                }
+                stack.push(path);
+            } else if let Ok(meta) = entry.metadata() {
+                total = total.saturating_add(meta.len());
+                if total >= cap_bytes {
+                    return (cap_bytes, true);
+                }
+            }
+        }
+    }
+    (total, false)
+}
+
+pub fn sanitize_filename(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_end_matches('.');
+    if trimmed.is_empty() {
+        "app".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn send_log(tx: &Sender<ExtractEvent>, msg: String) {
+    let ts = Local::now().format("%H:%M:%S");
+    let _ = tx.send(ExtractEvent::Log(format!("[{}] {}", ts, msg)));
+}

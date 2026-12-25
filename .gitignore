@@ -1,0 +1,20 @@
+# Cargo 编译产物
+/target/
+
+# 根目录打包出来的可执行文件与运行日志
+/*.exe
+/install.log
+
+# 避免把几百 MB 的离线安装包二进制提交进 Git 仓库
+/packages/**/*.exe
+/packages/**/*.msi
+/packages/**/*.zip
+/packages/**/*.7z
+/packages/**/*.rar
+/packages/**/*.msix
+/packages/**/*.msixbundle
+/packages/*.exe
+/packages/*.msi
+/packages/*.zip
+/packages/*.7z
+/packages/*.rar
