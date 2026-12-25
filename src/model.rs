@@ -60,6 +60,7 @@ pub struct AppItem {
     pub rel_path: String,
     pub full_path: PathBuf,
     pub name: String,
+    pub version: Option<String>,
     pub category: String,
     pub kind: InstallerKind,
     pub size_bytes: u64,
@@ -81,6 +82,19 @@ impl AppItem {
         } else {
             format!("{} B", self.size_bytes)
         }
+    }
+
+    /// 文件名是否还缺少已识别到的版本号
+    pub fn filename_missing_version(&self) -> bool {
+        let Some(ref ver) = self.version else {
+            return false;
+        };
+        let stem = self
+            .full_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        !stem_contains_version(stem, ver)
     }
 }
 
@@ -121,4 +135,107 @@ pub struct SavedAppEntry {
     pub name: String,
     pub silent_args: String,
     pub selected: bool,
+}
+
+/// 规范化 PE VersionInfo 或文本中的版本号字符串（剔除 0.0.0.0 / 逗号 / 尾部多余 .0）
+pub fn normalize_version_str(raw: &str) -> Option<String> {
+    let cleaned = raw
+        .trim()
+        .replace(',', ".")
+        .replace(' ', "");
+    let stripped = cleaned.trim_start_matches(['v', 'V']);
+
+    // 只截取开头的数字与点号组成的主版本串（例如 "2.3.2+abc" -> "2.3.2"）
+    let mut parts: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for ch in stripped.chars() {
+        if ch.is_ascii_digit() {
+            cur.push(ch);
+        } else if ch == '.' {
+            if cur.is_empty() {
+                break;
+            }
+            parts.push(std::mem::take(&mut cur));
+        } else {
+            break;
+        }
+    }
+    if !cur.is_empty() {
+        parts.push(cur);
+    }
+
+    if parts.len() < 2 || parts.len() > 4 {
+        return None;
+    }
+    // 过滤明显无效的全 0 版本（如 0.0.0.0）
+    if parts.iter().all(|p| p.chars().all(|c| c == '0')) {
+        return None;
+    }
+    // 过滤日期/超大数字误识别（比如 20261204）
+    if parts[0].len() > 4 {
+        return None;
+    }
+    // 4 段版本若末尾是 .0（如 7.4.4.0），精简为 3 段 7.4.4
+    if parts.len() == 4 && parts[3] == "0" {
+        parts.pop();
+    }
+
+    Some(parts.join("."))
+}
+
+/// 从文件名中提取版本号（例如 "BT-Xterm-Setup-0.2.3-x64" -> Some("0.2.3"), "winrarcn-1.5.2sc" -> Some("1.5.2")）
+pub fn extract_version_from_name(name: &str) -> Option<String> {
+    let bytes = name.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            // 要求前面是开头或常见分隔符（- _ 空格 v V (）
+            let valid_prev = i == 0
+                || matches!(
+                    bytes[i - 1] as char,
+                    '-' | '_' | ' ' | 'v' | 'V' | '(' | '.'
+                )
+                || !bytes[i - 1].is_ascii_alphanumeric();
+            if valid_prev {
+                let start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+                    i += 1;
+                }
+                let candidate = name[start..i].trim_end_matches('.');
+                if candidate.contains('.') {
+                    if let Some(ver) = normalize_version_str(candidate) {
+                        return Some(ver);
+                    }
+                }
+                continue;
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+pub fn stem_contains_version(stem: &str, ver: &str) -> bool {
+    let low = stem.to_lowercase();
+    let ver_low = ver.to_lowercase();
+    if low.contains(&ver_low) {
+        return true;
+    }
+    // 兼容 4 段 vs 3 段（如 stem 里已有 "1.5.2"，ver 是 "1.5.2.0"）
+    let short: Vec<&str> = ver_low.split('.').take(3).collect();
+    if short.len() >= 2 && low.contains(&short.join(".")) {
+        return true;
+    }
+    false
+}
+
+/// 将版本号干净地拼接到文件名主干上（若已包含则不重复拼）
+pub fn append_version_to_stem(stem: &str, version: Option<&str>) -> String {
+    let Some(ver) = version else {
+        return stem.to_string();
+    };
+    if ver.is_empty() || stem_contains_version(stem, ver) {
+        return stem.to_string();
+    }
+    format!("{}-v{}", stem, ver)
 }

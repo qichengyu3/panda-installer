@@ -2,13 +2,14 @@ use crate::desktop::{
     scan_desktop_candidates, start_extract_queue, DesktopCandidate, DesktopSourceKind,
     ExtractEvent, ExtractHandle, ExtractStatus,
 };
+use crate::icon::load_panda_avatar_texture;
 use crate::model::{AppItem, InstallStatus};
 use crate::runner::{start_install_queue, InstallHandle, WorkerEvent};
 use crate::scanner::{
-    config_path_for_packages_dir, load_saved_config, resolve_default_packages_dir, save_config,
-    scan_packages_dir,
+    config_path_for_packages_dir, load_saved_config, rename_packages_with_versions,
+    resolve_default_packages_dir, save_config, scan_packages_dir,
 };
-use eframe::egui::{self, Color32, CornerRadius, Margin, Pos2, RichText, Stroke, Vec2};
+use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
 use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::process::Command;
@@ -16,24 +17,23 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 
-// 熊猫原色调色板（奶白 + 墨黑 + 竹叶绿 + 腮红粉）
-const PANDA_BG: Color32 = Color32::from_rgb(249, 250, 246); // 柔和奶白底
-const PANDA_CARD: Color32 = Color32::from_rgb(255, 255, 255); // 纯白卡片
-const PANDA_INK: Color32 = Color32::from_rgb(34, 38, 44); // 熊猫墨黑
-const PANDA_MUTED: Color32 = Color32::from_rgb(120, 128, 138); // 柔和灰字
-const PANDA_BORDER: Color32 = Color32::from_rgb(228, 232, 224); // 浅竹灰边框
-const BAMBOO_GREEN: Color32 = Color32::from_rgb(62, 168, 102); // 竹叶绿主色
-const BAMBOO_LIGHT: Color32 = Color32::from_rgb(232, 247, 238); // 淡竹绿底
-const BLUSH_PINK: Color32 = Color32::from_rgb(244, 143, 177); // 熊猫腮红粉
-const BLUSH_TEXT: Color32 = Color32::from_rgb(194, 82, 124);
-const BLUSH_LIGHT: Color32 = Color32::from_rgb(254, 240, 245); // 淡粉底
-const SKY_BLUE: Color32 = Color32::from_rgb(46, 125, 210);
-const SKY_LIGHT: Color32 = Color32::from_rgb(235, 244, 255);
-const WARN_AMBER: Color32 = Color32::from_rgb(207, 120, 25); // 暖琥珀
-const WARN_LIGHT: Color32 = Color32::from_rgb(254, 246, 232);
-const ERR_RED: Color32 = Color32::from_rgb(214, 69, 69);
-const ERR_LIGHT: Color32 = Color32::from_rgb(254, 238, 238);
-const LOG_BG: Color32 = Color32::from_rgb(243, 246, 240); // 浅竹纸日志底
+// 真实熊猫原色调色板（暖米白毛 + 浅燕麦绒 + 绒墨黑 + 自然竹林绿）
+const PANDA_BG: Color32 = Color32::from_rgb(246, 244, 238); // 暖米白熊猫毛底色
+const PANDA_CARD: Color32 = Color32::from_rgb(255, 255, 253); // 柔暖纯白卡片
+const PANDA_INK: Color32 = Color32::from_rgb(31, 33, 36); // 绒墨黑（耳朵/手臂）
+const PANDA_MUTED: Color32 = Color32::from_rgb(115, 112, 104); // 柔和暖石灰
+const PANDA_BORDER: Color32 = Color32::from_rgb(225, 220, 209); // 浅燕麦边框
+const BAMBOO_GREEN: Color32 = Color32::from_rgb(76, 139, 66); // 自然竹叶绿主色
+const BAMBOO_LIGHT: Color32 = Color32::from_rgb(233, 243, 228); // 淡竹林底色
+const OAT_TEXT: Color32 = Color32::from_rgb(138, 96, 52); // 熊猫浅棕肚皮暖色字
+const OAT_LIGHT: Color32 = Color32::from_rgb(244, 236, 222); // 浅燕麦底色
+const SKY_BLUE: Color32 = Color32::from_rgb(54, 120, 190);
+const SKY_LIGHT: Color32 = Color32::from_rgb(234, 243, 252);
+const WARN_AMBER: Color32 = Color32::from_rgb(194, 112, 24);
+const WARN_LIGHT: Color32 = Color32::from_rgb(253, 245, 230);
+const ERR_RED: Color32 = Color32::from_rgb(206, 66, 66);
+const ERR_LIGHT: Color32 = Color32::from_rgb(253, 237, 237);
+const LOG_BG: Color32 = Color32::from_rgb(240, 238, 231); // 浅暖竹纸日志底
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveTab {
@@ -50,6 +50,7 @@ enum DesktopFilter {
 
 pub struct InstallerApp {
     active_tab: ActiveTab,
+    panda_avatar: egui::TextureHandle,
 
     // 装机列表状态
     packages_dir: PathBuf,
@@ -93,9 +94,11 @@ impl InstallerApp {
         let cfg_path = config_path_for_packages_dir(&packages_dir);
         let saved = load_saved_config(&cfg_path);
         let items = scan_packages_dir(&packages_dir, &saved, &saved.install_dir);
+        let panda_avatar = load_panda_avatar_texture(&cc.egui_ctx);
 
         let mut app = Self {
             active_tab: ActiveTab::InstallList,
+            panda_avatar,
             packages_dir,
             install_dir: saved.install_dir,
             apply_install_dir: saved.apply_install_dir,
@@ -415,9 +418,9 @@ impl eframe::App for InstallerApp {
                     .stroke(Stroke::new(1.0_f32, PANDA_BORDER)),
             )
             .show(ctx, |ui| {
-                // 第一行：熊猫头像 + 标题 + 主页签切换 + 气泡提示
+                // 第一行：真实熊猫头像 + 标题 + 主页签切换 + 气泡提示
                 ui.horizontal(|ui| {
-                    draw_panda_mascot(ui, 40.0, is_busy);
+                    draw_panda_avatar(ui, &self.panda_avatar, 44.0);
                     ui.add_space(6.0);
                     ui.vertical(|ui| {
                         ui.label(
@@ -892,6 +895,30 @@ impl InstallerApp {
                             item.kind.is_auto_silent() || !item.silent_args.trim().is_empty();
                     }
                 }
+                let missing_ver_cnt = self
+                    .items
+                    .iter()
+                    .filter(|i| i.filename_missing_version())
+                    .count();
+                if missing_ver_cnt > 0
+                    && pill_button(
+                        ui,
+                        &format!("补全文件名版本号 ({})", missing_ver_cnt),
+                        OAT_LIGHT,
+                        OAT_TEXT,
+                    )
+                    .clicked()
+                {
+                    let (renamed, rename_logs) = rename_packages_with_versions(&self.items);
+                    self.logs.extend(rename_logs);
+                    if renamed > 0 {
+                        self.rescan_packages();
+                        self.toast_msg =
+                            Some(format!("已为 {} 个软件包文件名补全版本号", renamed));
+                    } else {
+                        self.toast_msg = Some("没有需要补全版本号的文件".to_string());
+                    }
+                }
             });
 
             ui.add_space(8.0);
@@ -930,7 +957,7 @@ impl InstallerApp {
                     .inner_margin(Margin::symmetric(36, 30))
                     .show(ui, |ui| {
                         ui.vertical_centered(|ui| {
-                            draw_panda_mascot(ui, 72.0, false);
+                            draw_panda_avatar(ui, &self.panda_avatar, 80.0);
                             ui.add_space(12.0);
                             ui.label(
                                 RichText::new("文件夹里还是空空的呢")
@@ -1016,7 +1043,16 @@ impl InstallerApp {
                                         )
                                         .on_hover_text(item.full_path.display().to_string());
 
-                                        badge(ui, &item.category, BLUSH_LIGHT, BLUSH_TEXT);
+                                        badge(ui, &item.category, OAT_LIGHT, OAT_TEXT);
+
+                                        if let Some(ref ver) = item.version {
+                                            badge(
+                                                ui,
+                                                &format!("v{}", ver),
+                                                PANDA_BG,
+                                                PANDA_INK,
+                                            );
+                                        }
 
                                         let (k_bg, k_fg) = if item.kind.is_auto_silent() {
                                             (BAMBOO_LIGHT, BAMBOO_GREEN)
@@ -1134,7 +1170,7 @@ impl InstallerApp {
         if self.desktop_scan_rx.is_some() {
             ui.centered_and_justified(|ui| {
                 ui.vertical_centered(|ui| {
-                    draw_panda_mascot(ui, 64.0, true);
+                    draw_panda_avatar(ui, &self.panda_avatar, 72.0);
                     ui.add_space(10.0);
                     ui.label(
                         RichText::new("小熊猫正在翻看桌面快捷方式和安装包...")
@@ -1149,7 +1185,7 @@ impl InstallerApp {
         if self.desktop_items.is_empty() {
             ui.centered_and_justified(|ui| {
                 ui.vertical_centered(|ui| {
-                    draw_panda_mascot(ui, 64.0, false);
+                    draw_panda_avatar(ui, &self.panda_avatar, 72.0);
                     ui.add_space(10.0);
                     ui.label(
                         RichText::new("桌面上没有发现可提取的安装包或软件快捷方式")
@@ -1233,7 +1269,16 @@ impl InstallerApp {
                                         )
                                         .on_hover_text(&hover_detail);
 
-                                        badge(ui, &item.source_location, BLUSH_LIGHT, BLUSH_TEXT);
+                                        badge(ui, &item.source_location, OAT_LIGHT, OAT_TEXT);
+
+                                        if let Some(ref ver) = item.version {
+                                            badge(
+                                                ui,
+                                                &format!("v{}", ver),
+                                                PANDA_BG,
+                                                PANDA_INK,
+                                            );
+                                        }
 
                                         let (k_bg, k_fg) = if item.kind.is_direct_installer() {
                                             (BAMBOO_LIGHT, BAMBOO_GREEN)
@@ -1301,70 +1346,9 @@ impl InstallerApp {
     }
 }
 
-/// 矢量绘制一只圆滚滚的熊猫小头像（纯原色黑白 + 腮红粉）
-fn draw_panda_mascot(ui: &mut egui::Ui, size: f32, happy_working: bool) {
-    let (rect, _resp) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::hover());
-    let p = ui.painter();
-    let c = rect.center();
-    let r = size * 0.40;
-
-    let ear_r = r * 0.36;
-    p.circle_filled(Pos2::new(c.x - r * 0.72, c.y - r * 0.68), ear_r, PANDA_INK);
-    p.circle_filled(Pos2::new(c.x + r * 0.72, c.y - r * 0.68), ear_r, PANDA_INK);
-
-    p.circle_filled(c, r, Color32::WHITE);
-    p.circle_stroke(c, r, Stroke::new((size * 0.045).max(1.5), PANDA_INK));
-
-    let eye_r = r * 0.25;
-    let left_eye = Pos2::new(c.x - r * 0.36, c.y - r * 0.05);
-    let right_eye = Pos2::new(c.x + r * 0.36, c.y - r * 0.05);
-    p.circle_filled(left_eye, eye_r, PANDA_INK);
-    p.circle_filled(right_eye, eye_r, PANDA_INK);
-
-    let pupil_color = if happy_working {
-        BAMBOO_LIGHT
-    } else {
-        Color32::WHITE
-    };
-    p.circle_filled(
-        Pos2::new(left_eye.x + eye_r * 0.22, left_eye.y - eye_r * 0.22),
-        eye_r * 0.36,
-        pupil_color,
-    );
-    p.circle_filled(
-        Pos2::new(right_eye.x - eye_r * 0.22, right_eye.y - eye_r * 0.22),
-        eye_r * 0.36,
-        pupil_color,
-    );
-
-    p.circle_filled(
-        Pos2::new(c.x - r * 0.56, c.y + r * 0.26),
-        r * 0.16,
-        BLUSH_PINK.gamma_multiply(0.55),
-    );
-    p.circle_filled(
-        Pos2::new(c.x + r * 0.56, c.y + r * 0.26),
-        r * 0.16,
-        BLUSH_PINK.gamma_multiply(0.55),
-    );
-
-    p.circle_filled(Pos2::new(c.x, c.y + r * 0.18), r * 0.11, PANDA_INK);
-
-    let mouth_y = c.y + r * 0.34;
-    p.line_segment(
-        [
-            Pos2::new(c.x, c.y + r * 0.26),
-            Pos2::new(c.x - r * 0.12, mouth_y),
-        ],
-        Stroke::new((size * 0.035).max(1.2), PANDA_INK),
-    );
-    p.line_segment(
-        [
-            Pos2::new(c.x, c.y + r * 0.26),
-            Pos2::new(c.x + r * 0.12, mouth_y),
-        ],
-        Stroke::new((size * 0.035).max(1.2), PANDA_INK),
-    );
+/// 展示真实熊猫圆形头像纹理
+fn draw_panda_avatar(ui: &mut egui::Ui, tex: &egui::TextureHandle, size: f32) {
+    ui.add(egui::Image::new((tex.id(), Vec2::splat(size))));
 }
 
 fn tab_button(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {

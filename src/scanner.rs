@@ -1,4 +1,8 @@
-use crate::model::{AppItem, InstallStatus, InstallerKind, SavedAppEntry, SavedConfig};
+use crate::model::{
+    append_version_to_stem, extract_version_from_name, normalize_version_str, AppItem,
+    InstallStatus, InstallerKind, SavedAppEntry, SavedConfig,
+};
+use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
@@ -92,6 +96,9 @@ pub fn scan_packages_dir(packages_dir: &Path, saved: &SavedConfig, install_dir: 
         0,
     );
 
+    // 为文件名里尚未带版本号的软件包补充检测 PE 版本元数据（一次性批量查询，毫秒级）
+    enrich_package_versions(&mut items, install_dir);
+
     // 按分类 + 名称排序
     items.sort_by(|a, b| {
         a.category
@@ -100,6 +107,205 @@ pub fn scan_packages_dir(packages_dir: &Path, saved: &SavedConfig, install_dir: 
     });
 
     items
+}
+
+/// 一键为 packages/ 中尚无版本号的文件名补全 -v<版本号>
+pub fn rename_packages_with_versions(items: &[AppItem]) -> (usize, Vec<String>) {
+    let mut renamed = 0usize;
+    let mut logs = Vec::new();
+
+    for item in items {
+        if !item.filename_missing_version() {
+            continue;
+        }
+        let Some(ref ver) = item.version else {
+            continue;
+        };
+        let Some(parent) = item.full_path.parent() else {
+            continue;
+        };
+        let Some(stem) = item.full_path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let ext = item
+            .full_path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+
+        let new_stem = append_version_to_stem(stem, Some(ver));
+        if new_stem == stem {
+            continue;
+        }
+        let new_name = if ext.is_empty() {
+            new_stem
+        } else {
+            format!("{}.{}", new_stem, ext)
+        };
+        let new_path = parent.join(&new_name);
+        if new_path.exists() {
+            logs.push(format!("跳过重命名（目标已存在）: {}", new_name));
+            continue;
+        }
+        match fs::rename(&item.full_path, &new_path) {
+            Ok(()) => {
+                renamed += 1;
+                logs.push(format!(
+                    "已补全版本文件名: {} -> {}",
+                    item.full_path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy(),
+                    new_name
+                ));
+            }
+            Err(e) => {
+                logs.push(format!("重命名 {} 失败: {}", item.name, e));
+            }
+        }
+    }
+
+    (renamed, logs)
+}
+
+#[derive(Debug, Deserialize)]
+struct RawFileVersion {
+    path: String,
+    prod: Option<String>,
+    file: Option<String>,
+}
+
+/// 批量读取多个 Windows EXE 文件的 PE ProductVersion / FileVersion
+pub fn query_exe_versions_batch(paths: &[PathBuf]) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    if paths.is_empty() {
+        return map;
+    }
+
+    let list_literals: Vec<String> = paths
+        .iter()
+        .map(|p| format!("'{}'", p.display().to_string().replace('\'', "''")))
+        .collect();
+
+    let script = format!(
+        r#"
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$files = @({})
+$out = @()
+foreach ($f in $files) {{
+  if (Test-Path -LiteralPath $f) {{
+    try {{
+      $vi = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($f)
+      $out += [PSCustomObject]@{{
+        path = $f
+        prod = $vi.ProductVersion
+        file = $vi.FileVersion
+      }}
+    }} catch {{}}
+  }}
+}}
+if ($out.Count -eq 0) {{ '[]' }} else {{ $out | ConvertTo-Json -Compress }}
+"#,
+        list_literals.join(",")
+    );
+
+    let mut cmd = Command::new("powershell");
+    cmd.args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script]);
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let Ok(output) = cmd.output() else {
+        return map;
+    };
+    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let parsed: Vec<RawFileVersion> = if text.starts_with('[') {
+        serde_json::from_str(&text).unwrap_or_default()
+    } else if text.starts_with('{') {
+        serde_json::from_str::<RawFileVersion>(&text)
+            .map(|one| vec![one])
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    for row in parsed {
+        let ver = row
+            .prod
+            .as_deref()
+            .and_then(normalize_version_str)
+            .or_else(|| row.file.as_deref().and_then(normalize_version_str));
+        if let Some(v) = ver {
+            map.insert(row.path.to_lowercase(), v);
+        }
+    }
+    map
+}
+
+fn enrich_package_versions(items: &mut [AppItem], install_dir: &str) {
+    let mut query_paths: Vec<PathBuf> = Vec::new();
+    // item_idx -> probe_exe_path
+    let mut probe_map: Vec<(usize, PathBuf)> = Vec::new();
+
+    for (idx, item) in items.iter().enumerate() {
+        if item.version.is_some() {
+            continue;
+        }
+        match item.kind {
+            InstallerKind::ZipPortable => {
+                // 若本机安装目录里已经解压过该绿色包，顺手读取里面主程序的版本号
+                let installed_sub = Path::new(install_dir.trim()).join(&item.name);
+                if let Some(exe) = find_shallow_exe(&installed_sub) {
+                    query_paths.push(exe.clone());
+                    probe_map.push((idx, exe));
+                }
+            }
+            InstallerKind::Msi => {}
+            _ => {
+                query_paths.push(item.full_path.clone());
+                probe_map.push((idx, item.full_path.clone()));
+            }
+        }
+    }
+
+    if query_paths.is_empty() {
+        return;
+    }
+
+    let versions = query_exe_versions_batch(&query_paths);
+    for (idx, probe_path) in probe_map {
+        if let Some(ver) = versions.get(&probe_path.display().to_string().to_lowercase()) {
+            items[idx].version = Some(ver.clone());
+        }
+    }
+}
+
+fn find_shallow_exe(dir: &Path) -> Option<PathBuf> {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return None;
+    };
+    let mut fallback = None;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_file()
+            && p.extension()
+                .and_then(|s| s.to_str())
+                .map(|e| e.eq_ignore_ascii_case("exe"))
+                .unwrap_or(false)
+        {
+            let low = p
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default()
+                .to_lowercase();
+            if !low.contains("unins") && !low.contains("update") && !low.contains("crash") {
+                return Some(p);
+            }
+            if fallback.is_none() {
+                fallback = Some(p);
+            }
+        }
+    }
+    fallback
 }
 
 fn collect_dir(
@@ -180,10 +386,14 @@ fn collect_dir(
         // 新扫描到的软件：如果本机已经装过，默认取消勾选防止重复装
         let selected = saved_selected.unwrap_or(!installed_locally);
 
+        let version = extract_version_from_name(&name)
+            .or_else(|| extract_version_from_name(&rel_path));
+
         out.push(AppItem {
             rel_path,
             full_path: path,
             name,
+            version,
             category: category.to_string(),
             kind,
             size_bytes,

@@ -1,3 +1,5 @@
+use crate::model::{append_version_to_stem, extract_version_from_name, normalize_version_str};
+use crate::scanner::query_exe_versions_batch;
 use chrono::Local;
 use serde::Deserialize;
 use std::collections::HashSet;
@@ -64,6 +66,7 @@ pub enum ExtractStatus {
 pub struct DesktopCandidate {
     pub id: String,
     pub name: String,
+    pub version: Option<String>,
     pub source_path: PathBuf,
     pub source_location: String,
     pub kind: DesktopSourceKind,
@@ -94,14 +97,18 @@ impl DesktopCandidate {
 
     pub fn output_filename(&self) -> String {
         match &self.kind {
-            DesktopSourceKind::InstallerFile { .. } => self
-                .source_path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("package.exe")
-                .to_string(),
+            DesktopSourceKind::InstallerFile { ext } => {
+                let raw_stem = self
+                    .source_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&self.name);
+                let stem_with_ver = append_version_to_stem(raw_stem, self.version.as_deref());
+                format!("{}.{}", sanitize_filename(&stem_with_ver), ext)
+            }
             DesktopSourceKind::ShortcutAppDir { .. } | DesktopSourceKind::ShortcutSingleExe => {
-                format!("{}.zip", sanitize_filename(&self.name))
+                let stem_with_ver = append_version_to_stem(&self.name, self.version.as_deref());
+                format!("{}.zip", sanitize_filename(&stem_with_ver))
             }
         }
     }
@@ -124,6 +131,8 @@ struct RawShortcut {
     name: String,
     target: String,
     location: String,
+    prod_ver: Option<String>,
+    file_ver: Option<String>,
 }
 
 /// 扫描桌面（当前用户桌面 + 公共桌面）以及可选的下载目录
@@ -192,7 +201,7 @@ pub fn scan_desktop_candidates(
                     .unwrap_or(&file_name)
                     .to_string();
                 let size_bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-                let already = existing_package_names.contains(&file_name.to_lowercase());
+                let version = extract_version_from_name(&stem);
 
                 let warning = if size_bytes > 1024 * 1024 * 1024 {
                     Some("体积超过 1 GB，提取耗时稍长".to_string())
@@ -203,6 +212,7 @@ pub fn scan_desktop_candidates(
                 results.push(DesktopCandidate {
                     id: key,
                     name: stem,
+                    version,
                     source_path: path,
                     source_location: loc_label.to_string(),
                     kind: DesktopSourceKind::InstallerFile { ext: ext_lower },
@@ -210,12 +220,45 @@ pub fn scan_desktop_candidates(
                     size_capped: false,
                     warning,
                     selected: false,
-                    status: if already {
-                        ExtractStatus::AlreadyExists
-                    } else {
-                        ExtractStatus::Pending
-                    },
+                    status: ExtractStatus::Pending,
                 });
+            }
+        }
+
+        // 为文件名里不含版本号的 .exe 桌面安装包批量补充 PE 版本号
+        let need_ver_exes: Vec<PathBuf> = results
+            .iter()
+            .filter(|c| {
+                c.version.is_none()
+                    && matches!(&c.kind, DesktopSourceKind::InstallerFile { ext } if ext == "exe")
+            })
+            .map(|c| c.source_path.clone())
+            .collect();
+        if !need_ver_exes.is_empty() {
+            let ver_map = query_exe_versions_batch(&need_ver_exes);
+            for item in &mut results {
+                if item.version.is_none() {
+                    if let Some(v) =
+                        ver_map.get(&item.source_path.display().to_string().to_lowercase())
+                    {
+                        item.version = Some(v.clone());
+                    }
+                }
+            }
+        }
+
+        for item in &mut results {
+            let out_low = item.output_filename().to_lowercase();
+            let raw_low = item
+                .source_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default()
+                .to_lowercase();
+            if existing_package_names.contains(&out_low)
+                || existing_package_names.contains(&raw_low)
+            {
+                item.status = ExtractStatus::AlreadyExists;
             }
         }
     }
@@ -248,8 +291,21 @@ pub fn scan_desktop_candidates(
                 continue;
             }
 
-            let out_zip = format!("{}.zip", sanitize_filename(&sc.name)).to_lowercase();
-            let already = existing_package_names.contains(&out_zip);
+            let version = sc
+                .prod_ver
+                .as_deref()
+                .and_then(normalize_version_str)
+                .or_else(|| sc.file_ver.as_deref().and_then(normalize_version_str))
+                .or_else(|| extract_version_from_name(&sc.name));
+
+            let out_zip_ver = format!(
+                "{}.zip",
+                sanitize_filename(&append_version_to_stem(&sc.name, version.as_deref()))
+            )
+            .to_lowercase();
+            let out_zip_plain = format!("{}.zip", sanitize_filename(&sc.name)).to_lowercase();
+            let already = existing_package_names.contains(&out_zip_ver)
+                || existing_package_names.contains(&out_zip_plain);
 
             if let Some((app_dir, main_rel)) = resolve_safe_app_dir(&target_path) {
                 // 扫描目录体积（上限 1.2GB 截断，保证瞬间响应不卡顿）
@@ -274,6 +330,7 @@ pub fn scan_desktop_candidates(
                 results.push(DesktopCandidate {
                     id: target_key,
                     name: sc.name,
+                    version,
                     source_path: target_path,
                     source_location: sc.location,
                     kind: DesktopSourceKind::ShortcutAppDir {
@@ -296,6 +353,7 @@ pub fn scan_desktop_candidates(
                 results.push(DesktopCandidate {
                     id: target_key,
                     name: sc.name,
+                    version,
                     source_path: target_path,
                     source_location: sc.location,
                     kind: DesktopSourceKind::ShortcutSingleExe,
@@ -644,10 +702,20 @@ foreach ($p in $pairs) {
     try {
       $sc = $ws.CreateShortcut($_.FullName)
       if ($sc.TargetPath) {
+        $pv = $null; $fv = $null
+        if (Test-Path -LiteralPath $sc.TargetPath) {
+          try {
+            $vi = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($sc.TargetPath)
+            $pv = $vi.ProductVersion
+            $fv = $vi.FileVersion
+          } catch {}
+        }
         $out += [PSCustomObject]@{
           name = $_.BaseName
           target = $sc.TargetPath
           location = $p.Label
+          prod_ver = $pv
+          file_ver = $fv
         }
       }
     } catch {}
