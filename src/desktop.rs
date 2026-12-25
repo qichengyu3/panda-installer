@@ -722,6 +722,9 @@ fn pack_dir_to_zip(
                 stack.push(path);
                 continue;
             }
+            if should_skip_junk_file(&file_name) {
+                continue;
+            }
 
             let Ok(rel) = path.strip_prefix(app_dir) else {
                 continue;
@@ -1001,21 +1004,64 @@ fn should_skip_cache_dir(dir_name: &str) -> bool {
     let low = dir_name.to_ascii_lowercase();
     matches!(
         low.as_str(),
+        // 浏览器 / Electron / GPU / 编译缓存
         "cache"
+            | "cache_data"
+            | "cacheddata"
+            | "cachedextensions"
+            | "cachedprofilesdata"
             | "gpucache"
             | "code cache"
             | "dawncache"
             | "dawngraphitecache"
             | "dawnwebgpucache"
+            | "grshadercache"
+            | "graphitedawncache"
+            | "shadercache"
+            | "service worker"
+            | "wasmttsengine"
+            | "shared dictionary"
+            // 聊天记录 / 用户数据 / 登录态 / 本地存储（绝不打包隐私数据）
+            | "tdata"
+            | "user data"
+            | "userdata"
+            | "local storage"
+            | "session storage"
+            | "indexeddb"
+            | "blob_storage"
+            | "webstorage"
+            | "partitions"
+            | "wechat files"
+            | "tencent files"
+            | "filerecv"
+            | "msg"
+            | "chat"
+            | "chatdata"
+            // 日志 / 崩溃转储 / 临时与更新残留
             | "crashpad"
             | "crashdumps"
+            | "dumps"
             | "logs"
             | "log"
             | "temp"
             | "tmp"
-            | "service worker"
-            | "shadercache"
+            | "update"
+            | "updates"
+            | "updater"
+            | "downloads"
+            | "backup"
+            | "backups"
     )
+}
+
+fn should_skip_junk_file(file_name: &str) -> bool {
+    let low = file_name.to_ascii_lowercase();
+    low.ends_with(".log")
+        || low.ends_with(".dmp")
+        || low.ends_with(".bak")
+        || low.ends_with(".tmp")
+        || low == "thumbs.db"
+        || low == "desktop.ini"
 }
 
 fn estimate_dir_size(root: &Path, cap_bytes: u64) -> (u64, bool) {
