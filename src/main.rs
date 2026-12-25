@@ -23,20 +23,22 @@ fn main() -> eframe::Result<()> {
         .join("window.toml");
     let saved_win = WindowState::load(&window_state_path);
 
-    let mut viewport = egui::ViewportBuilder::default()
-        .with_title(title)
-        .with_icon(icon::panda_window_icon())
-        .with_min_inner_size([640.0, 440.0]);
-
-    let initial_zoom = if let Some(ref st) = saved_win {
-        viewport = viewport
-            .with_position([st.x, st.y])
-            .with_inner_size([st.width.clamp(640.0, 2400.0), st.height.clamp(440.0, 1600.0)]);
-        st.ui_zoom.clamp(0.70, 1.25)
+    let (init_w, init_h, init_zoom, restore_phys_pos) = if let Some(ref st) = saved_win {
+        (
+            st.logical_w.clamp(640.0, 1800.0),
+            st.logical_h.clamp(440.0, 1200.0),
+            st.ui_zoom.clamp(0.70, 1.25),
+            Some((st.phys_x, st.phys_y)),
+        )
     } else {
-        viewport = viewport.with_inner_size([840.0, 560.0]);
-        0.92
+        (840.0, 560.0, 0.92, None)
     };
+
+    let viewport = egui::ViewportBuilder::default()
+        .with_title(title.clone())
+        .with_icon(icon::panda_window_icon())
+        .with_inner_size([init_w, init_h])
+        .with_min_inner_size([640.0, 440.0]);
 
     let options = eframe::NativeOptions {
         viewport,
@@ -49,8 +51,10 @@ fn main() -> eframe::Result<()> {
         Box::new(move |cc| {
             Ok(Box::new(ui::InstallerApp::new(
                 cc,
+                title,
                 window_state_path,
-                initial_zoom,
+                init_zoom,
+                restore_phys_pos,
             )))
         }),
     )

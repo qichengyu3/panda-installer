@@ -82,9 +82,11 @@ pub struct InstallerApp {
     current_extract_detail: String,
 
     // 共用状态
+    window_title: String,
     window_state_path: PathBuf,
-    last_window_pos: Option<[f32; 2]>,
-    last_window_size: Option<[f32; 2]>,
+    pending_restore_pos: Option<(i32, i32)>,
+    last_phys_pos: Option<(i32, i32)>,
+    last_logical_size: Option<[f32; 2]>,
     ui_zoom: f32,
     logs: Vec<String>,
     toast_msg: Option<String>,
@@ -94,8 +96,10 @@ pub struct InstallerApp {
 impl InstallerApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
+        window_title: String,
         window_state_path: PathBuf,
         initial_zoom: f32,
+        pending_restore_pos: Option<(i32, i32)>,
     ) -> Self {
         setup_chinese_fonts(&cc.egui_ctx);
         configure_panda_style(&cc.egui_ctx);
@@ -139,9 +143,11 @@ impl InstallerApp {
             logs: Vec::new(),
             toast_msg: None,
             show_logs: true,
+            window_title,
             window_state_path,
-            last_window_pos: None,
-            last_window_size: None,
+            pending_restore_pos,
+            last_phys_pos: None,
+            last_logical_size: None,
             ui_zoom: initial_zoom,
         };
         app.logs.push(format!(
@@ -427,13 +433,20 @@ impl InstallerApp {
 
 impl eframe::App for InstallerApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        if let (Some([x, y]), Some([width, height])) = (self.last_window_pos, self.last_window_size)
+        #[cfg(target_os = "windows")]
+        let phys = crate::model::win_pos::get_physical_pos(&self.window_title)
+            .or(self.last_phys_pos);
+        #[cfg(not(target_os = "windows"))]
+        let phys = self.last_phys_pos;
+
+        if let (Some((phys_x, phys_y)), Some([logical_w, logical_h])) =
+            (phys, self.last_logical_size)
         {
             let state = WindowState {
-                x,
-                y,
-                width,
-                height,
+                phys_x,
+                phys_y,
+                logical_w,
+                logical_h,
                 ui_zoom: self.ui_zoom,
             };
             state.save(&self.window_state_path);
@@ -444,21 +457,29 @@ impl eframe::App for InstallerApp {
         if (ctx.zoom_factor() - self.ui_zoom).abs() > 0.005 {
             ctx.set_zoom_factor(self.ui_zoom);
         }
-        // 实时记录非最小化时的窗口位置与尺寸，关闭时写入 window.toml
+
+        // 仅在启动首帧通过 Win32 物理坐标一次性恢复上次关闭前的显示器位置
+        if let Some((px, py)) = self.pending_restore_pos.take() {
+            #[cfg(target_os = "windows")]
+            {
+                let _ = crate::model::win_pos::restore_physical_pos(&self.window_title, px, py);
+            }
+        }
+
+        // 记录窗口真实物理位置与逻辑尺寸
+        #[cfg(target_os = "windows")]
+        if let Some(pos) = crate::model::win_pos::get_physical_pos(&self.window_title) {
+            self.last_phys_pos = Some(pos);
+        }
         ctx.input(|i| {
             let vp = i.viewport();
-            let minimized = vp.minimized.unwrap_or(false);
-            if !minimized {
-                if let Some(outer) = vp.outer_rect {
-                    if outer.min.x > -10000.0 && outer.min.y > -10000.0 {
-                        self.last_window_pos = Some([outer.min.x, outer.min.y]);
-                    }
-                }
+            if !vp.minimized.unwrap_or(false) {
                 if let Some(inner) = vp.inner_rect {
-                    let w = inner.width();
-                    let h = inner.height();
+                    // 还原为 100% 基准逻辑尺寸，避免乘除 zoom 漂移
+                    let w = inner.width() * self.ui_zoom;
+                    let h = inner.height() * self.ui_zoom;
                     if w >= 400.0 && h >= 300.0 {
-                        self.last_window_size = Some([w, h]);
+                        self.last_logical_size = Some([w, h]);
                     }
                 }
             }

@@ -139,10 +139,11 @@ pub struct SavedAppEntry {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WindowState {
-    pub x: f32,
-    pub y: f32,
-    pub width: f32,
-    pub height: f32,
+    /// Windows 虚拟桌面真实物理像素坐标（跨 4K/2K/1K 多屏无缩放误差）
+    pub phys_x: i32,
+    pub phys_y: i32,
+    pub logical_w: f32,
+    pub logical_h: f32,
     #[serde(default = "default_ui_zoom")]
     pub ui_zoom: f32,
 }
@@ -155,13 +156,12 @@ impl WindowState {
     pub fn load(path: &std::path::Path) -> Option<Self> {
         let text = std::fs::read_to_string(path).ok()?;
         let state: Self = toml::from_str(&text).ok()?;
-        // 过滤最小化/异常离屏坐标
-        if !state.x.is_finite()
-            || !state.y.is_finite()
-            || state.x < -10000.0
-            || state.y < -10000.0
-            || state.width < 400.0
-            || state.height < 300.0
+        if state.phys_x < -16000
+            || state.phys_y < -16000
+            || !state.logical_w.is_finite()
+            || !state.logical_h.is_finite()
+            || state.logical_w < 400.0
+            || state.logical_h < 300.0
         {
             return None;
         }
@@ -171,6 +171,101 @@ impl WindowState {
     pub fn save(&self, path: &std::path::Path) {
         if let Ok(text) = toml::to_string_pretty(self) {
             let _ = std::fs::write(path, text);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub mod win_pos {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    #[repr(C)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOZORDER: u32 = 0x0004;
+    const MONITOR_DEFAULTTONULL: u32 = 0;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn FindWindowW(lp_class_name: *const u16, lp_window_name: *const u16) -> *mut c_void;
+        fn GetWindowRect(hwnd: *mut c_void, lp_rect: *mut Rect) -> i32;
+        fn IsIconic(hwnd: *mut c_void) -> i32;
+        fn MonitorFromPoint(pt: Point, dw_flags: u32) -> *mut c_void;
+        fn SetWindowPos(
+            hwnd: *mut c_void,
+            hwnd_insert_after: *mut c_void,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            u_flags: u32,
+        ) -> i32;
+    }
+
+    fn find_app_hwnd(title: &str) -> *mut c_void {
+        let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe { FindWindowW(std::ptr::null(), wide.as_ptr()) }
+    }
+
+    /// 获取本窗口当前的真实物理像素左上角坐标（最小化时返回 None）
+    pub fn get_physical_pos(title: &str) -> Option<(i32, i32)> {
+        let hwnd = find_app_hwnd(title);
+        if hwnd.is_null() {
+            return None;
+        }
+        unsafe {
+            if IsIconic(hwnd) != 0 {
+                return None;
+            }
+            let mut r = Rect::default();
+            if GetWindowRect(hwnd, &mut r) != 0 && r.left > -16000 && r.top > -16000 {
+                Some((r.left, r.top))
+            } else {
+                None
+            }
+        }
+    }
+
+    /// 将本窗口移动到指定的真实物理像素位置（先校验目标点位于有效显示器内）
+    pub fn restore_physical_pos(title: &str, x: i32, y: i32) -> bool {
+        let hwnd = find_app_hwnd(title);
+        if hwnd.is_null() {
+            return false;
+        }
+        unsafe {
+            // 校验目标窗口左上角偏内 (x+60, y+40) 确实落在当前已连接的某块显示器上
+            let hmon = MonitorFromPoint(
+                Point {
+                    x: x.saturating_add(60),
+                    y: y.saturating_add(40),
+                },
+                MONITOR_DEFAULTTONULL,
+            );
+            if hmon.is_null() {
+                return false;
+            }
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                x,
+                y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER,
+            ) != 0
         }
     }
 }
