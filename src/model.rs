@@ -203,8 +203,12 @@ pub mod win_pos {
     const SWP_FRAMECHANGED: u32 = 0x0020;
     const MONITOR_DEFAULTTONULL: u32 = 0;
     const GWL_STYLE: i32 = -16;
-    const WS_CAPTION: i32 = 0x00C0_0000;
-    const WS_SYSMENU: i32 = 0x0008_0000;
+    const WS_POPUP: u32 = 0x8000_0000;
+    const WS_CAPTION: u32 = 0x00C0_0000;
+    const WS_SYSMENU: u32 = 0x0008_0000;
+    const WS_THICKFRAME: u32 = 0x0004_0000;
+    const WS_MINIMIZEBOX: u32 = 0x0002_0000;
+    const WS_MAXIMIZEBOX: u32 = 0x0001_0000;
 
     #[link(name = "user32")]
     extern "system" {
@@ -283,11 +287,13 @@ pub mod win_pos {
             return false;
         }
         unsafe {
-            // 清除 WS_CAPTION | WS_SYSMENU，彻底隐藏系统残留的幽灵「最小化/最大化/关闭」三键
-            let style = GetWindowLongW(hwnd, GWL_STYLE);
-            let clean_style = style & !(WS_CAPTION | WS_SYSMENU);
+            // 切换为纯净 WS_POPUP 无边框样式，彻底消除 Windows 11 DWM 强行绘制的幽灵「— □ ×」三键
+            let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+            let strip_mask =
+                WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
+            let clean_style = (style & !strip_mask) | WS_POPUP;
             if clean_style != style {
-                let _ = SetWindowLongW(hwnd, GWL_STYLE, clean_style);
+                let _ = SetWindowLongW(hwnd, GWL_STYLE, clean_style as i32);
                 let _ = SetWindowPos(
                     hwnd,
                     std::ptr::null_mut(),
