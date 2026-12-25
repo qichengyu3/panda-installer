@@ -14,8 +14,8 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_title("熊猫装机盒 · Windows 离线一键装机工具")
             .with_icon(icon::panda_window_icon())
-            .with_inner_size([1060.0, 720.0])
-            .with_min_inner_size([860.0, 560.0]),
+            .with_inner_size([840.0, 560.0])
+            .with_min_inner_size([640.0, 440.0]),
         ..Default::default()
     };
 
