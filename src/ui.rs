@@ -17,15 +17,15 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 
-// Gemini 桌面端 + 烟熏毛玻璃半透色板（premultiplied alpha）
-const GEMINI_SIDEBAR: Color32 = Color32::from_rgba_premultiplied(21, 22, 23, 178); // 磨砂深灰侧边栏
-const GEMINI_CAPSULE: Color32 = Color32::from_rgba_premultiplied(24, 25, 27, 198); // 磨砂悬浮胶囊
-const GEMINI_CARD: Color32 = Color32::from_rgba_premultiplied(22, 23, 26, 176); // 磨砂悬浮卡片
-const GEMINI_BOTTOM: Color32 = Color32::from_rgba_premultiplied(20, 21, 24, 186); // 磨砂底栏
-const GEMINI_SURFACE_DEEP: Color32 = Color32::from_rgba_premultiplied(14, 14, 16, 180);
-const GEMINI_CHIP: Color32 = Color32::from_rgba_premultiplied(40, 42, 46, 195);
-const GEMINI_BORDER: Color32 = Color32::from_rgba_premultiplied(64, 68, 78, 95); // 柔和玻璃亮边
-const GEMINI_DIVIDER: Color32 = Color32::from_rgba_premultiplied(56, 60, 70, 80);
+// Gemini 极光 + 超透玻璃融背景色板（premultiplied alpha，轻雾感不突兀）
+const GEMINI_SIDEBAR: Color32 = Color32::from_rgba_premultiplied(16, 17, 20, 118); // 46% 轻烟熏侧栏
+const GEMINI_CAPSULE: Color32 = Color32::from_rgba_premultiplied(24, 26, 34, 62); // 24% 轻透玻璃胶囊
+const GEMINI_CARD: Color32 = Color32::from_rgba_premultiplied(20, 22, 30, 38); // 15% 极透融背景卡片
+const GEMINI_BOTTOM: Color32 = Color32::from_rgba_premultiplied(16, 17, 24, 76); // 30% 轻透底栏
+const GEMINI_SURFACE_DEEP: Color32 = Color32::from_rgba_premultiplied(14, 15, 22, 56); // 22% 轻透输入框/槽
+const GEMINI_CHIP: Color32 = Color32::from_rgba_premultiplied(36, 38, 50, 58); // 23% 轻透胶囊标签
+const GEMINI_BORDER: Color32 = Color32::from_rgba_premultiplied(44, 46, 56, 48); // 极细柔和玻璃亮边
+const GEMINI_DIVIDER: Color32 = Color32::from_rgba_premultiplied(38, 40, 48, 42);
 const GEMINI_TEXT: Color32 = Color32::from_rgb(227, 227, 227); // #e3e3e3 主白字
 const GEMINI_MUTED: Color32 = Color32::from_rgb(154, 160, 166); // #9aa0a6 次级灰字
 const GEMINI_BLUE: Color32 = Color32::from_rgb(168, 199, 250); // #a8c7fa Gemini 淡蓝主强调
@@ -1102,8 +1102,8 @@ impl InstallerApp {
                                             egui::TextEdit::singleline(&mut item.silent_args)
                                                 .hint_text("静默参数（留空=手动）")
                                                 .font(egui::FontId::monospace(11.5))
-                                                .desired_width(165.0)
-                                                .margin(Margin::symmetric(8, 4)),
+                                                .desired_width(142.0)
+                                                .margin(Margin::symmetric(8, 3)),
                                         );
                                     },
                                 );
@@ -1454,14 +1454,18 @@ fn sidebar_cat_item(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Respo
 }
 
 fn capsule_chip(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
-    let (bg, fg) = if active {
-        (Color32::from_rgb(56, 62, 86), GEMINI_BLUE)
+    let (bg, fg, border) = if active {
+        (
+            Color32::from_rgba_premultiplied(46, 56, 86, 92),
+            GEMINI_BLUE,
+            Color32::from_rgba_premultiplied(80, 96, 138, 96),
+        )
     } else {
-        (GEMINI_CHIP, GEMINI_TEXT)
+        (GEMINI_CHIP, GEMINI_TEXT, GEMINI_BORDER)
     };
     let btn = egui::Button::new(RichText::new(label).size(12.0).color(fg))
         .fill(bg)
-        .stroke(Stroke::NONE)
+        .stroke(Stroke::new(1.0_f32, border))
         .corner_radius(CornerRadius::same(99));
     ui.add(btn)
 }
@@ -1514,6 +1518,7 @@ fn danger_pill(ui: &mut egui::Ui, label: &str) -> egui::Response {
 fn tag_pill(ui: &mut egui::Ui, text: &str, fg: Color32) -> egui::Response {
     egui::Frame::NONE
         .fill(GEMINI_CHIP)
+        .stroke(Stroke::new(1.0_f32, GEMINI_BORDER))
         .corner_radius(CornerRadius::same(99))
         .inner_margin(Margin::symmetric(8, 2))
         .show(ui, |ui| ui.label(RichText::new(text).size(11.0).color(fg)))
