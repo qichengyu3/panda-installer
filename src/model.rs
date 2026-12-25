@@ -198,17 +198,8 @@ pub mod win_pos {
     }
 
     const SWP_NOSIZE: u32 = 0x0001;
-    const SWP_NOMOVE: u32 = 0x0002;
     const SWP_NOZORDER: u32 = 0x0004;
-    const SWP_FRAMECHANGED: u32 = 0x0020;
     const MONITOR_DEFAULTTONULL: u32 = 0;
-    const GWL_STYLE: i32 = -16;
-    const WS_POPUP: u32 = 0x8000_0000;
-    const WS_CAPTION: u32 = 0x00C0_0000;
-    const WS_SYSMENU: u32 = 0x0008_0000;
-    const WS_THICKFRAME: u32 = 0x0004_0000;
-    const WS_MINIMIZEBOX: u32 = 0x0002_0000;
-    const WS_MAXIMIZEBOX: u32 = 0x0001_0000;
 
     #[link(name = "user32")]
     extern "system" {
@@ -216,8 +207,6 @@ pub mod win_pos {
         fn GetWindowRect(hwnd: *mut c_void, lp_rect: *mut Rect) -> i32;
         fn IsIconic(hwnd: *mut c_void) -> i32;
         fn MonitorFromPoint(pt: Point, dw_flags: u32) -> *mut c_void;
-        fn GetWindowLongW(hwnd: *mut c_void, n_index: i32) -> i32;
-        fn SetWindowLongW(hwnd: *mut c_void, n_index: i32, dw_new_long: i32) -> i32;
         fn SetWindowPos(
             hwnd: *mut c_void,
             hwnd_insert_after: *mut c_void,
@@ -280,31 +269,14 @@ pub mod win_pos {
         }
     }
 
-    /// 开启 Windows 11 暗色原生 Acrylic 毛玻璃（兼容 Win10 降级）+ 深色标题栏
+    /// 开启 Windows 11 暗色原生 Acrylic 毛玻璃（兼容 Win10 降级）+ 融入主色调的原生标题栏
     pub fn apply_gemini_frosted_glass(hwnd_val: isize) -> bool {
         let hwnd = hwnd_val as *mut c_void;
         if hwnd.is_null() {
             return false;
         }
         unsafe {
-            // 切换为纯净 WS_POPUP 无边框样式，彻底消除 Windows 11 DWM 强行绘制的幽灵「— □ ×」三键
-            let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
-            let strip_mask =
-                WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
-            let clean_style = (style & !strip_mask) | WS_POPUP;
-            if clean_style != style {
-                let _ = SetWindowLongW(hwnd, GWL_STYLE, clean_style as i32);
-                let _ = SetWindowPos(
-                    hwnd,
-                    std::ptr::null_mut(),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
-                );
-            }
-
+            // DWMWA_USE_IMMERSIVE_DARK_MODE = 20
             let dark_mode: u32 = 1;
             let _ = DwmSetWindowAttribute(
                 hwnd,
@@ -313,12 +285,30 @@ pub mod win_pos {
                 std::mem::size_of::<u32>() as u32,
             );
 
-            // Windows 11 原生圆角与阴影（DWMWA_WINDOW_CORNER_PREFERENCE = 33, DWMWCP_ROUND = 2）
+            // Windows 11 原生圆角（DWMWA_WINDOW_CORNER_PREFERENCE = 33, DWMWCP_ROUND = 2）
             let corner_round: u32 = 2;
             let _ = DwmSetWindowAttribute(
                 hwnd,
                 33,
                 &corner_round as *const u32 as *const c_void,
+                std::mem::size_of::<u32>() as u32,
+            );
+
+            // DWMWA_CAPTION_COLOR = 35（COLORREF 格式 0x00BBGGRR，对应深靛蓝 #161824，与顶部栏自然融合）
+            let caption_color: u32 = 0x0024_1816;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                35,
+                &caption_color as *const u32 as *const c_void,
+                std::mem::size_of::<u32>() as u32,
+            );
+
+            // DWMWA_BORDER_COLOR = 34（柔和深靛蓝描边）
+            let border_color: u32 = 0x0046_322C;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                34,
+                &border_color as *const u32 as *const c_void,
                 std::mem::size_of::<u32>() as u32,
             );
 

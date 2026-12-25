@@ -662,7 +662,7 @@ impl eframe::App for InstallerApp {
                 let full_rect = ui.max_rect();
                 egui::Image::new((self.nebula_bg.id(), full_rect.size())).paint_at(ui, full_rect);
 
-                // 1. 顶部无边框一体化磨砂导航栏（空白缝隙支持拖动窗口与双击最大化，不遮挡按钮点击）
+                // 1. 顶部一体化磨砂导航栏
                 egui::TopBottomPanel::top("gemini_topbar")
                     .frame(
                         egui::Frame::NONE
@@ -674,8 +674,7 @@ impl eframe::App for InstallerApp {
                         self.render_topbar(ui, is_busy);
                     });
 
-                // 无边框窗口 8 方向边缘自由缩放支持 + 边缘流动极光边框
-                handle_frameless_resize(ctx, full_rect);
+                // 边缘流动极光边框
                 draw_flowing_border_glow(ctx, ui.painter(), full_rect);
 
                 // 2. 底部磨砂状态与一键操作栏
@@ -794,37 +793,8 @@ impl InstallerApp {
                 }
             });
 
-            // 右侧：无边框窗口控制按钮 + 常用快捷操作 + 缩放控制
+            // 右侧：常用快捷操作 + 缩放控制（窗口最小化/最大化/关闭统一使用 Windows 原生标题栏）
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                // 原生风格 最小化 / 最大化 / 关闭 按钮
-                if window_ctrl_btn(ui, "×", true)
-                    .on_hover_text("关闭")
-                    .clicked()
-                {
-                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-                let is_max = ui
-                    .ctx()
-                    .input(|i| i.viewport().maximized.unwrap_or(false));
-                if window_ctrl_btn(ui, if is_max { "❐" } else { "□" }, false)
-                    .on_hover_text(if is_max { "还原" } else { "最大化" })
-                    .clicked()
-                {
-                    ui.ctx()
-                        .send_viewport_cmd(egui::ViewportCommand::Maximized(!is_max));
-                }
-                if window_ctrl_btn(ui, "—", false)
-                    .on_hover_text("最小化")
-                    .clicked()
-                {
-                    ui.ctx()
-                        .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-                }
-
-                ui.add_space(6.0);
-                ui.separator();
-                ui.add_space(4.0);
-
                 if mini_chip(ui, "+").on_hover_text("放大界面").clicked() {
                     self.ui_zoom = (self.ui_zoom + 0.08).min(1.25);
                 }
@@ -880,26 +850,6 @@ impl InstallerApp {
                         let _ = Command::new("explorer").arg(&self.packages_dir).spawn();
                     }
                 });
-
-                // 仅将按钮之间的剩余空白区域作为窗口拖拽/双击最大化热区，绝不拦截任何按钮点击
-                let drag_rect = ui.available_rect_before_wrap();
-                if drag_rect.width() > 8.0 {
-                    let drag_resp = ui.interact(
-                        drag_rect,
-                        egui::Id::new("frameless_titlebar_drag"),
-                        egui::Sense::click_and_drag(),
-                    );
-                    if drag_resp.drag_started_by(egui::PointerButton::Primary) {
-                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
-                    }
-                    if drag_resp.double_clicked() {
-                        let is_max = ui
-                            .ctx()
-                            .input(|i| i.viewport().maximized.unwrap_or(false));
-                        ui.ctx()
-                            .send_viewport_cmd(egui::ViewportCommand::Maximized(!is_max));
-                    }
-                }
             });
         });
     }
@@ -1993,71 +1943,7 @@ fn status_pill(
         .response
 }
 
-fn window_ctrl_btn(ui: &mut egui::Ui, symbol: &str, is_close: bool) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(28.0, 26.0), egui::Sense::click());
-    if resp.hovered() {
-        let hover_bg = if is_close {
-            Color32::from_rgba_premultiplied(196, 48, 52, 220)
-        } else {
-            Color32::from_rgba_premultiplied(56, 60, 74, 140)
-        };
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(8), hover_bg);
-    }
-    let fg = if resp.hovered() && is_close {
-        Color32::WHITE
-    } else if resp.hovered() {
-        GEMINI_TEXT
-    } else {
-        GEMINI_MUTED
-    };
-    ui.painter().text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        symbol,
-        egui::FontId::proportional(13.0),
-        fg,
-    );
-    resp
-}
-
-/// 为无边框窗口提供 8 方向边缘自由拖拽缩放
-fn handle_frameless_resize(ctx: &egui::Context, win_rect: egui::Rect) {
-    let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-    if is_max {
-        return;
-    }
-    let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else {
-        return;
-    };
-
-    const EDGE: f32 = 6.0;
-    let left = (pos.x - win_rect.min.x).abs() <= EDGE;
-    let right = (win_rect.max.x - pos.x).abs() <= EDGE;
-    let top = (pos.y - win_rect.min.y).abs() <= EDGE;
-    let bottom = (win_rect.max.y - pos.y).abs() <= EDGE;
-
-    let dir = match (left, right, top, bottom) {
-        (true, _, true, _) => Some((egui::ResizeDirection::NorthWest, egui::CursorIcon::ResizeNwSe)),
-        (_, true, true, _) => Some((egui::ResizeDirection::NorthEast, egui::CursorIcon::ResizeNeSw)),
-        (true, _, _, true) => Some((egui::ResizeDirection::SouthWest, egui::CursorIcon::ResizeNeSw)),
-        (_, true, _, true) => Some((egui::ResizeDirection::SouthEast, egui::CursorIcon::ResizeNwSe)),
-        (true, _, _, _) => Some((egui::ResizeDirection::West, egui::CursorIcon::ResizeHorizontal)),
-        (_, true, _, _) => Some((egui::ResizeDirection::East, egui::CursorIcon::ResizeHorizontal)),
-        (_, _, true, _) => Some((egui::ResizeDirection::North, egui::CursorIcon::ResizeVertical)),
-        (_, _, _, true) => Some((egui::ResizeDirection::South, egui::CursorIcon::ResizeVertical)),
-        _ => None,
-    };
-
-    if let Some((resize_dir, cursor)) = dir {
-        ctx.set_cursor_icon(cursor);
-        if ctx.input(|i| i.pointer.primary_pressed()) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(resize_dir));
-        }
-    }
-}
-
-/// 在无边框窗口外缘绘制柔和流动的 Gemini 极光流光边框（冰白 -> 淡蓝 -> 靛紫）
+/// 在窗口内容外缘绘制柔和流动的 Gemini 极光流光边框（冰白 -> 淡蓝 -> 靛紫）
 fn draw_flowing_border_glow(ctx: &egui::Context, painter: &egui::Painter, rect: egui::Rect) {
     if ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
         return;

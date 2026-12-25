@@ -37,7 +37,6 @@ fn main() -> eframe::Result<()> {
     let viewport = egui::ViewportBuilder::default()
         .with_title(title.clone())
         .with_icon(icon::panda_window_icon())
-        .with_decorations(false)
         .with_transparent(true)
         .with_inner_size([init_w, init_h])
         .with_min_inner_size([680.0, 460.0]);
