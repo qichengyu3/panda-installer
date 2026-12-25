@@ -428,12 +428,20 @@ impl eframe::App for InstallerApp {
                     draw_panda_avatar(ui, &self.panda_avatar, 36.0);
                     ui.add_space(4.0);
                     ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new("熊猫装机盒")
-                                .size(16.5)
-                                .strong()
-                                .color(PANDA_INK),
-                        );
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("熊猫装机盒")
+                                    .size(16.5)
+                                    .strong()
+                                    .color(PANDA_INK),
+                            );
+                            badge(
+                                ui,
+                                &format!("v{}", env!("CARGO_PKG_VERSION")),
+                                OAT_LIGHT,
+                                OAT_TEXT,
+                            );
+                        });
                         let sub = if self.worker.is_some() {
                             "正在努力啃竹子装软件中..."
                         } else if self.extract_worker.is_some() {
