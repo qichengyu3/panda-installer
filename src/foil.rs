@@ -1,19 +1,20 @@
 use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 
-/// 镭射箔设计系统色板
-pub const PRINT_SHEET: Color32 = Color32::from_rgb(12, 11, 16); // #0c0b10
-pub const PANEL_BG: Color32 = Color32::from_rgb(20, 19, 25); // #141319
-pub const PANEL_INSET: Color32 = Color32::from_rgb(15, 14, 20);
-pub const FOIL_INK: Color32 = Color32::from_rgb(22, 21, 28); // #16151c
-pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(236, 236, 242); // #ececf2
-pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(169, 168, 182); // #a9a8b6
-pub const TEXT_PLACEHOLDER: Color32 = Color32::from_rgb(108, 107, 120); // #6c6b78
-pub const FOCUS_SILVER: Color32 = Color32::from_rgb(201, 200, 212); // #c9c8d4
-pub const HAIRLINE_10: Color32 = Color32::from_rgba_premultiplied(26, 26, 28, 26); // rgba(255,255,255,0.10)
-pub const HAIRLINE_15: Color32 = Color32::from_rgba_premultiplied(38, 38, 42, 38); // rgba(255,255,255,0.15)
-pub const SPECTRAL_GREEN: Color32 = Color32::from_rgb(0, 215, 119); // #00d777
-pub const SPECTRAL_RED: Color32 = Color32::from_rgb(210, 5, 45); // #d2052d
-pub const SPECTRAL_AMBER: Color32 = Color32::from_rgb(235, 179, 72);
+/// 纯白高透毛玻璃 + 亮银镭射箔设计系统色板（premultiplied alpha 常量）
+pub const GLASS_CANVAS: Color32 = Color32::from_rgba_premultiplied(62, 62, 62, 62); // 极致通透纯白玻璃底
+pub const GLASS_NAV: Color32 = Color32::from_rgba_premultiplied(118, 118, 118, 118); // 顶/底栏磨砂白
+pub const GLASS_CARD: Color32 = Color32::from_rgba_premultiplied(138, 138, 138, 138); // 卡片磨砂白
+pub const GLASS_INSET: Color32 = Color32::from_rgba_premultiplied(130, 131, 133, 135); // 输入框/日志浅磨砂
+pub const GLASS_PILL: Color32 = Color32::from_rgba_premultiplied(165, 165, 165, 165);
+pub const FOIL_INK: Color32 = Color32::from_rgb(22, 21, 28); // #16151c 深墨主字
+pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(22, 21, 28); // 高对比深墨字
+pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(76, 75, 90); // 清晰次级灰字
+pub const FOCUS_SILVER: Color32 = Color32::from_rgb(138, 138, 156); // 焦点银边
+pub const GLASS_EDGE_BRIGHT: Color32 = Color32::from_rgba_premultiplied(210, 210, 210, 210); // 玻璃高光白边
+pub const GLASS_EDGE_SUBTLE: Color32 = Color32::from_rgba_premultiplied(4, 4, 6, 32); // 极细暗银裁切线
+pub const SPECTRAL_GREEN: Color32 = Color32::from_rgb(16, 148, 86); // 清透翠绿状态
+pub const SPECTRAL_RED: Color32 = Color32::from_rgb(202, 28, 56); // 状态红
+pub const SPECTRAL_AMBER: Color32 = Color32::from_rgb(186, 112, 16); // 状态暖琥珀
 
 const GRATING_PERIOD_NM: f32 = 1500.0;
 const LAMP_Z_PX: f32 = 300.0;
@@ -201,11 +202,11 @@ pub fn light_foil_button(
     let radius = CornerRadius::same(12);
 
     if !enabled {
-        painter.rect_filled(rect, radius, Color32::from_rgb(42, 41, 50));
+        painter.rect_filled(rect, radius, Color32::from_rgba_unmultiplied(235, 236, 242, 140));
         painter.rect_stroke(
             rect,
             radius,
-            Stroke::new(1.0_f32, HAIRLINE_10),
+            Stroke::new(1.0_f32, GLASS_EDGE_SUBTLE),
             egui::StrokeKind::Inside,
         );
         painter.text(
@@ -213,7 +214,7 @@ pub fn light_foil_button(
             egui::Align2::CENTER_CENTER,
             label,
             egui::FontId::proportional(14.0),
-            Color32::from_rgb(108, 107, 120),
+            Color32::from_rgb(138, 138, 152),
         );
         return resp;
     }
@@ -296,7 +297,7 @@ pub fn light_foil_button(
     resp
 }
 
-/// 暗银箔衍射进度条（Dark Silver Foil + Screen Spectrum）
+/// 亮银箔衍射进度条（透明白玻璃轨道 + 亮银光栅衍射进度填充）
 pub fn dark_foil_progress_bar(
     ui: &mut egui::Ui,
     progress: f32,
@@ -310,12 +311,12 @@ pub fn dark_foil_progress_bar(
     let painter = ui.painter();
     let radius = CornerRadius::same(10);
 
-    // 暗印张轨道
-    painter.rect_filled(rect, radius, PRINT_SHEET);
+    // 透亮白玻璃轨道
+    painter.rect_filled(rect, radius, GLASS_INSET);
     painter.rect_stroke(
         rect,
         radius,
-        Stroke::new(1.0_f32, HAIRLINE_15),
+        Stroke::new(1.0_f32, GLASS_EDGE_SUBTLE),
         egui::StrokeKind::Inside,
     );
 
@@ -344,14 +345,14 @@ pub fn dark_foil_progress_bar(
             let s_rect =
                 Rect::from_min_max(Pos2::new(x0, fill_rect.min.y), Pos2::new(x1, fill_rect.max.y));
 
-            let base = sample_dark_silver_base(t);
+            let base = sample_light_silver_base(t);
             let (spec, hl) =
                 compute_diffraction_rgb(s_rect.center(), lamp, 0.25, shimmer_phase);
 
-            // 暗银箔用 screen 混合衍射光谱
             let mut out = [0.0_f32; 3];
             for c in 0..3 {
-                out[c] = screen_blend(base[c] * 0.72, spec[c] * 0.58 + hl * 0.18);
+                let ov = overlay_blend(base[c], spec[c]);
+                out[c] = screen_blend(base[c] * 0.62 + ov * 0.38, hl * 0.22);
             }
             clip.rect_filled(s_rect, CornerRadius::ZERO, to_color32(out));
         }
@@ -359,7 +360,7 @@ pub fn dark_foil_progress_bar(
         painter.rect_stroke(
             fill_rect,
             radius,
-            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(201, 200, 212, 90)),
+            Stroke::new(1.0_f32, GLASS_EDGE_BRIGHT),
             egui::StrokeKind::Inside,
         );
     }
@@ -369,7 +370,7 @@ pub fn dark_foil_progress_bar(
         egui::Align2::CENTER_CENTER,
         text,
         egui::FontId::monospace(11.5),
-        TEXT_PRIMARY,
+        FOIL_INK,
     );
 }
 

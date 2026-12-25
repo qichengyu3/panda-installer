@@ -198,6 +198,29 @@ pub mod win_pos {
     const SWP_NOZORDER: u32 = 0x0004;
     const MONITOR_DEFAULTTONULL: u32 = 0;
 
+    #[repr(C)]
+    struct Margins {
+        cx_left_width: i32,
+        cx_right_width: i32,
+        cy_top_height: i32,
+        cy_bottom_height: i32,
+    }
+
+    #[repr(C)]
+    struct AccentPolicy {
+        accent_state: u32,
+        accent_flags: u32,
+        gradient_color: u32,
+        animation_id: u32,
+    }
+
+    #[repr(C)]
+    struct WindowCompositionAttribData {
+        attrib: u32,
+        pv_data: *mut c_void,
+        cb_data: usize,
+    }
+
     #[link(name = "user32")]
     extern "system" {
         fn FindWindowW(lp_class_name: *const u16, lp_window_name: *const u16) -> *mut c_void;
@@ -213,6 +236,85 @@ pub mod win_pos {
             cy: i32,
             u_flags: u32,
         ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleA(lp_module_name: *const u8) -> *mut c_void;
+        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *mut c_void;
+    }
+
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmExtendFrameIntoClientArea(hwnd: *mut c_void, p_mar_inset: *const Margins) -> i32;
+        fn DwmSetWindowAttribute(
+            hwnd: *mut c_void,
+            dw_attribute: u32,
+            pv_attribute: *const c_void,
+            cb_attribute: u32,
+        ) -> i32;
+    }
+
+    /// 开启 Windows 11 原生 Acrylic 亚克力高透毛玻璃（并自动兼容 Windows 10）+ 浅色标题栏
+    pub fn enable_frosted_glass(title: &str) -> bool {
+        let hwnd = find_app_hwnd(title);
+        if hwnd.is_null() {
+            return false;
+        }
+        unsafe {
+            // 1. 浅色标题栏（DWMWA_USE_IMMERSIVE_DARK_MODE = 20, value = 0）
+            let dark_mode: u32 = 0;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                20,
+                &dark_mode as *const u32 as *const c_void,
+                std::mem::size_of::<u32>() as u32,
+            );
+
+            // 2. 将玻璃材质扩展到整个客户区
+            let margins = Margins {
+                cx_left_width: -1,
+                cx_right_width: -1,
+                cy_top_height: -1,
+                cy_bottom_height: -1,
+            };
+            let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+
+            // 3. Windows 11 22H2+ 原生 Acrylic 毛玻璃（DWMWA_SYSTEMBACKDROP_TYPE = 38, DWMSBT_TRANSIENTWINDOW = 3）
+            let backdrop_acrylic: u32 = 3;
+            let hr = DwmSetWindowAttribute(
+                hwnd,
+                38,
+                &backdrop_acrylic as *const u32 as *const c_void,
+                std::mem::size_of::<u32>() as u32,
+            );
+
+            // 4. 若系统不支持 Win11 Backdrop（如 Win10），动态加载 SetWindowCompositionAttribute 降级为 Win10 Acrylic
+            if hr != 0 {
+                let hmod = GetModuleHandleA(b"user32.dll\0".as_ptr());
+                if !hmod.is_null() {
+                    let proc = GetProcAddress(hmod, b"SetWindowCompositionAttribute\0".as_ptr());
+                    if !proc.is_null() {
+                        type SetWcaFn =
+                            unsafe extern "system" fn(*mut c_void, *mut WindowCompositionAttribData) -> i32;
+                        let func: SetWcaFn = std::mem::transmute(proc);
+                        let mut policy = AccentPolicy {
+                            accent_state: 4, // ACCENT_ENABLE_ACRYLICBLURBEHIND
+                            accent_flags: 2,
+                            gradient_color: 0x55FF_FFFF,
+                            animation_id: 0,
+                        };
+                        let mut data = WindowCompositionAttribData {
+                            attrib: 19,
+                            pv_data: &mut policy as *mut AccentPolicy as *mut c_void,
+                            cb_data: std::mem::size_of::<AccentPolicy>(),
+                        };
+                        let _ = func(hwnd, &mut data);
+                    }
+                }
+            }
+            true
+        }
     }
 
     fn find_app_hwnd(title: &str) -> *mut c_void {

@@ -4,9 +4,9 @@ use crate::desktop::{
 };
 use crate::foil::{
     dark_foil_progress_bar, draw_foil_accent_strip, draw_foil_hairline, light_foil_button,
-    mono_label, FOCUS_SILVER, FOIL_INK, HAIRLINE_10, HAIRLINE_15, PANEL_BG, PANEL_INSET,
-    PRINT_SHEET, SPECTRAL_AMBER, SPECTRAL_GREEN, SPECTRAL_RED, TEXT_PLACEHOLDER, TEXT_PRIMARY,
-    TEXT_SECONDARY,
+    mono_label, FOCUS_SILVER, FOIL_INK, GLASS_CANVAS, GLASS_CARD, GLASS_EDGE_BRIGHT,
+    GLASS_EDGE_SUBTLE, GLASS_INSET, GLASS_NAV, GLASS_PILL, SPECTRAL_AMBER, SPECTRAL_GREEN,
+    SPECTRAL_RED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use crate::icon::load_panda_avatar_texture;
 use crate::model::{AppItem, InstallStatus, WindowState};
@@ -74,6 +74,7 @@ pub struct InstallerApp {
     // 共用状态
     window_title: String,
     window_state_path: PathBuf,
+    glass_applied: bool,
     pending_restore_pos: Option<(i32, i32)>,
     last_phys_pos: Option<(i32, i32)>,
     last_logical_size: Option<[f32; 2]>,
@@ -136,6 +137,7 @@ impl InstallerApp {
             show_logs: true,
             window_title,
             window_state_path,
+            glass_applied: false,
             pending_restore_pos,
             last_phys_pos: None,
             last_logical_size: None,
@@ -416,6 +418,11 @@ impl InstallerApp {
 }
 
 impl eframe::App for InstallerApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        // 关键：完全透明清除背景，让 Windows 原生 Acrylic 毛玻璃模糊透进来
+        egui::Rgba::TRANSPARENT.to_array()
+    }
+
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         #[cfg(target_os = "windows")]
         let phys =
@@ -440,6 +447,20 @@ impl eframe::App for InstallerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if (ctx.zoom_factor() - self.ui_zoom).abs() > 0.005 {
             ctx.set_zoom_factor(self.ui_zoom);
+        }
+
+        // 首帧开启 Windows 原生 Acrylic 高透毛玻璃 + 浅色标题栏
+        if !self.glass_applied {
+            #[cfg(target_os = "windows")]
+            {
+                if crate::model::win_pos::enable_frosted_glass(&self.window_title) {
+                    self.glass_applied = true;
+                }
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                self.glass_applied = true;
+            }
         }
 
         // 启动首帧通过 Win32 物理坐标一次性恢复上次关闭前的显示器位置
@@ -481,16 +502,16 @@ impl eframe::App for InstallerApp {
         let is_busy = self.is_busy();
         let lamp = self.shared_lamp;
 
-        // 1. Collector Navigation：近黑印张边缘轻导航 + 动态光栅底线
+        // 1. 顶部纯白磨砂玻璃轻导航 + 动态光栅底线
         let top_resp = egui::TopBottomPanel::top("collector_nav")
             .frame(
                 egui::Frame::NONE
-                    .fill(PRINT_SHEET)
+                    .fill(GLASS_NAV)
                     .inner_margin(Margin::symmetric(20, 11)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    // 动漫熊猫头像 + 细银框
+                    // 动漫熊猫头像 + 亮白玻璃细框
                     let (avatar_rect, _) =
                         ui.allocate_exact_size(Vec2::splat(32.0), egui::Sense::hover());
                     egui::Image::new((self.panda_avatar.id(), Vec2::splat(32.0)))
@@ -498,7 +519,7 @@ impl eframe::App for InstallerApp {
                     ui.painter().rect_stroke(
                         avatar_rect,
                         CornerRadius::same(8),
-                        Stroke::new(1.0_f32, HAIRLINE_15),
+                        Stroke::new(1.0_f32, GLASS_EDGE_BRIGHT),
                         egui::StrokeKind::Inside,
                     );
 
@@ -536,7 +557,6 @@ impl eframe::App for InstallerApp {
                     });
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        // 克制的缩放控制
                         if ghost_button(ui, "+").on_hover_text("放大界面").clicked() {
                             self.ui_zoom = (self.ui_zoom + 0.08).min(1.25);
                         }
@@ -556,14 +576,14 @@ impl eframe::App for InstallerApp {
                         if let Some(msg) = &self.toast_msg {
                             ui.add_space(6.0);
                             egui::Frame::NONE
-                                .fill(PANEL_BG)
+                                .fill(GLASS_PILL)
                                 .corner_radius(CornerRadius::same(99))
-                                .stroke(Stroke::new(1.0_f32, HAIRLINE_15))
+                                .stroke(Stroke::new(1.0_f32, GLASS_EDGE_BRIGHT))
                                 .inner_margin(Margin::symmetric(10, 3))
                                 .show(ui, |ui| {
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new(msg).size(11.5).color(FOCUS_SILVER),
+                                            RichText::new(msg).size(11.5).color(FOIL_INK),
                                         )
                                         .truncate(),
                                     );
@@ -578,13 +598,13 @@ impl eframe::App for InstallerApp {
             lamp,
         );
 
-        // 2. 底部行动面板：浅银箔主按钮 + 暗银箔衍射进度条 + 折叠日志
+        // 2. 底部纯白磨砂玻璃行动面板：浅银箔主按钮 + 亮银衍射进度条 + 折叠日志
         egui::TopBottomPanel::bottom("bottom_dock")
             .frame(
                 egui::Frame::NONE
-                    .fill(PANEL_BG)
+                    .fill(GLASS_NAV)
                     .inner_margin(Margin::symmetric(20, 12))
-                    .stroke(Stroke::new(1.0_f32, HAIRLINE_10)),
+                    .stroke(Stroke::new(1.0_f32, GLASS_EDGE_BRIGHT)),
             )
             .show(ctx, |ui| {
                 if self.active_tab == ActiveTab::InstallList {
@@ -596,9 +616,9 @@ impl eframe::App for InstallerApp {
                 if self.show_logs {
                     ui.add_space(10.0);
                     egui::Frame::NONE
-                        .fill(PRINT_SHEET)
+                        .fill(GLASS_INSET)
                         .corner_radius(CornerRadius::same(10))
-                        .stroke(Stroke::new(1.0_f32, HAIRLINE_10))
+                        .stroke(Stroke::new(1.0_f32, GLASS_EDGE_SUBTLE))
                         .inner_margin(Margin::symmetric(12, 8))
                         .show(ui, |ui| {
                             egui::ScrollArea::vertical()
@@ -619,15 +639,14 @@ impl eframe::App for InstallerApp {
                 }
             });
 
-        // 3. 中间近黑印张主体
+        // 3. 中间极致通透纯白毛玻璃主体
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::NONE
-                    .fill(PRINT_SHEET)
+                    .fill(GLASS_CANVAS)
                     .inner_margin(Margin::symmetric(20, 14)),
             )
             .show(ctx, |ui| {
-                // 统一暗面板控制区（#141319 + 1px 10% 细白边 + 16px 圆角）
                 self.render_control_deck(ui, is_busy);
                 ui.add_space(12.0);
 
@@ -643,9 +662,9 @@ impl eframe::App for InstallerApp {
 impl InstallerApp {
     fn render_control_deck(&mut self, ui: &mut egui::Ui, is_busy: bool) {
         egui::Frame::NONE
-            .fill(PANEL_BG)
+            .fill(GLASS_CARD)
             .corner_radius(CornerRadius::same(16))
-            .stroke(Stroke::new(1.0_f32, HAIRLINE_10))
+            .stroke(Stroke::new(1.0_f32, GLASS_EDGE_BRIGHT))
             .inner_margin(Margin::symmetric(16, 12))
             .show(ui, |ui| {
                 // 第一行：软件包路径
@@ -653,9 +672,9 @@ impl InstallerApp {
                     ui.label(mono_label("PACKAGES"));
                     ui.add_space(4.0);
                     egui::Frame::NONE
-                        .fill(PANEL_INSET)
+                        .fill(GLASS_INSET)
                         .corner_radius(CornerRadius::same(10))
-                        .stroke(Stroke::new(1.0_f32, HAIRLINE_15))
+                        .stroke(Stroke::new(1.0_f32, GLASS_EDGE_SUBTLE))
                         .inner_margin(Margin::symmetric(10, 5))
                         .show(ui, |ui| {
                             ui.add(
@@ -707,7 +726,7 @@ impl InstallerApp {
                         Pos2::new(sep_rect.min.x, sep_rect.min.y),
                         Pos2::new(sep_rect.max.x, sep_rect.min.y),
                     ],
-                    Stroke::new(1.0_f32, HAIRLINE_10),
+                    Stroke::new(1.0_f32, GLASS_EDGE_SUBTLE),
                 );
                 ui.add_space(10.0);
 
@@ -998,9 +1017,9 @@ impl InstallerApp {
         if self.items.is_empty() {
             ui.centered_and_justified(|ui| {
                 egui::Frame::NONE
-                    .fill(PANEL_BG)
+                    .fill(GLASS_CARD)
                     .corner_radius(CornerRadius::same(20))
-                    .stroke(Stroke::new(1.0_f32, HAIRLINE_10))
+                    .stroke(Stroke::new(1.0_f32, GLASS_EDGE_BRIGHT))
                     .inner_margin(Margin::symmetric(40, 32))
                     .show(ui, |ui| {
                         ui.vertical_centered(|ui| {
@@ -1055,12 +1074,12 @@ impl InstallerApp {
                     let stroke_col = match item.status {
                         InstallStatus::Installing => FOCUS_SILVER,
                         InstallStatus::Failed(_) => SPECTRAL_RED,
-                        _ if item.selected => HAIRLINE_15,
-                        _ => HAIRLINE_10,
+                        _ if item.selected => GLASS_EDGE_BRIGHT,
+                        _ => GLASS_EDGE_SUBTLE,
                     };
 
                     let frame_resp = egui::Frame::NONE
-                        .fill(PANEL_BG)
+                        .fill(GLASS_CARD)
                         .corner_radius(CornerRadius::same(14))
                         .stroke(Stroke::new(1.0_f32, stroke_col))
                         .inner_margin(Margin::symmetric(14, 10))
@@ -1269,8 +1288,8 @@ impl InstallerApp {
                     let stroke_col = match item.status {
                         ExtractStatus::Extracting => FOCUS_SILVER,
                         ExtractStatus::Failed(_) => SPECTRAL_RED,
-                        _ if item.selected => HAIRLINE_15,
-                        _ => HAIRLINE_10,
+                        _ if item.selected => GLASS_EDGE_BRIGHT,
+                        _ => GLASS_EDGE_SUBTLE,
                     };
 
                     let hover_detail = match &item.kind {
@@ -1288,7 +1307,7 @@ impl InstallerApp {
                     };
 
                     let frame_resp = egui::Frame::NONE
-                        .fill(PANEL_BG)
+                        .fill(GLASS_CARD)
                         .corner_radius(CornerRadius::same(14))
                         .stroke(Stroke::new(1.0_f32, stroke_col))
                         .inner_margin(Margin::symmetric(14, 10))
@@ -1395,11 +1414,11 @@ impl InstallerApp {
 
 fn nav_tab(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
     let (bg, fg, border) = if active {
-        (PANEL_BG, TEXT_PRIMARY, FOCUS_SILVER)
+        (GLASS_PILL, FOIL_INK, GLASS_EDGE_BRIGHT)
     } else {
         (Color32::TRANSPARENT, TEXT_SECONDARY, Color32::TRANSPARENT)
     };
-    let btn = egui::Button::new(RichText::new(label).size(13.0).color(fg))
+    let btn = egui::Button::new(RichText::new(label).size(13.0).strong().color(fg))
         .fill(bg)
         .stroke(Stroke::new(1.0_f32, border))
         .corner_radius(CornerRadius::same(99))
@@ -1408,16 +1427,16 @@ fn nav_tab(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
 }
 
 fn ghost_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
-    let btn = egui::Button::new(RichText::new(label).size(12.5).color(TEXT_SECONDARY))
-        .fill(PANEL_INSET)
-        .stroke(Stroke::new(1.0_f32, HAIRLINE_10))
+    let btn = egui::Button::new(RichText::new(label).size(12.5).color(TEXT_PRIMARY))
+        .fill(GLASS_INSET)
+        .stroke(Stroke::new(1.0_f32, GLASS_EDGE_SUBTLE))
         .corner_radius(CornerRadius::same(10));
     ui.add(btn)
 }
 
 fn silver_outline_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
-    let btn = egui::Button::new(RichText::new(label).size(12.5).color(TEXT_PRIMARY))
-        .fill(PANEL_BG)
+    let btn = egui::Button::new(RichText::new(label).size(12.5).strong().color(FOIL_INK))
+        .fill(GLASS_PILL)
         .stroke(Stroke::new(1.0_f32, FOCUS_SILVER))
         .corner_radius(CornerRadius::same(10));
     ui.add(btn)
@@ -1425,7 +1444,7 @@ fn silver_outline_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
 
 fn danger_outline_button(ui: &mut egui::Ui, label: &str, color: Color32) -> egui::Response {
     let btn = egui::Button::new(RichText::new(label).size(13.0).strong().color(color))
-        .fill(PANEL_INSET)
+        .fill(GLASS_PILL)
         .stroke(Stroke::new(1.0_f32, color))
         .corner_radius(CornerRadius::same(12))
         .min_size(Vec2::new(96.0, 38.0));
@@ -1434,9 +1453,9 @@ fn danger_outline_button(ui: &mut egui::Ui, label: &str, color: Color32) -> egui
 
 fn pill_filter(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
     let (bg, fg, border) = if active {
-        (Color32::from_rgb(233, 232, 240), FOIL_INK, FOCUS_SILVER)
+        (FOIL_INK, Color32::WHITE, FOIL_INK)
     } else {
-        (PANEL_BG, TEXT_SECONDARY, HAIRLINE_10)
+        (GLASS_CARD, TEXT_PRIMARY, GLASS_EDGE_BRIGHT)
     };
     let btn = egui::Button::new(RichText::new(label).size(12.5).color(fg))
         .fill(bg)
@@ -1447,9 +1466,9 @@ fn pill_filter(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
 
 fn dark_badge(ui: &mut egui::Ui, text: &str, fg: Color32) -> egui::Response {
     egui::Frame::NONE
-        .fill(PANEL_INSET)
+        .fill(GLASS_INSET)
         .corner_radius(CornerRadius::same(99))
-        .stroke(Stroke::new(1.0_f32, HAIRLINE_10))
+        .stroke(Stroke::new(1.0_f32, GLASS_EDGE_SUBTLE))
         .inner_margin(Margin::symmetric(8, 2))
         .show(ui, |ui| ui.label(RichText::new(text).size(11.0).color(fg)))
         .response
@@ -1457,9 +1476,9 @@ fn dark_badge(ui: &mut egui::Ui, text: &str, fg: Color32) -> egui::Response {
 
 fn mono_badge(ui: &mut egui::Ui, text: &str, fg: Color32) -> egui::Response {
     egui::Frame::NONE
-        .fill(PRINT_SHEET)
+        .fill(GLASS_PILL)
         .corner_radius(CornerRadius::same(99))
-        .stroke(Stroke::new(1.0_f32, HAIRLINE_15))
+        .stroke(Stroke::new(1.0_f32, GLASS_EDGE_BRIGHT))
         .inner_margin(Margin::symmetric(8, 2))
         .show(ui, |ui| {
             ui.label(RichText::new(text).monospace().size(11.0).color(fg))
@@ -1501,43 +1520,41 @@ fn setup_chinese_fonts(ctx: &egui::Context) {
 }
 
 fn configure_foil_dark_style(ctx: &egui::Context) {
-    let mut visuals = egui::Visuals::dark();
-    visuals.panel_fill = PRINT_SHEET;
-    visuals.window_fill = PANEL_BG;
-    visuals.extreme_bg_color = PRINT_SHEET;
-    visuals.faint_bg_color = PANEL_INSET;
+    let mut visuals = egui::Visuals::light();
+    visuals.panel_fill = Color32::TRANSPARENT;
+    visuals.window_fill = GLASS_CARD;
+    visuals.extreme_bg_color = GLASS_INSET;
+    visuals.faint_bg_color = GLASS_CANVAS;
     visuals.override_text_color = Some(TEXT_PRIMARY);
-    visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(201, 200, 212, 50);
+    visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(138, 138, 156, 65);
     visuals.selection.stroke = Stroke::new(1.0_f32, FOCUS_SILVER);
 
-    visuals.widgets.noninteractive.bg_fill = PANEL_BG;
+    visuals.widgets.noninteractive.bg_fill = GLASS_CARD;
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, HAIRLINE_10);
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, GLASS_EDGE_SUBTLE);
 
-    visuals.widgets.inactive.bg_fill = PANEL_INSET;
-    visuals.widgets.inactive.weak_bg_fill = PANEL_INSET;
-    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT_SECONDARY);
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, HAIRLINE_15);
+    visuals.widgets.inactive.bg_fill = GLASS_INSET;
+    visuals.widgets.inactive.weak_bg_fill = GLASS_INSET;
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, GLASS_EDGE_SUBTLE);
     visuals.widgets.inactive.corner_radius = CornerRadius::same(10);
 
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(28, 27, 36);
-    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
+    visuals.widgets.hovered.bg_fill = GLASS_PILL;
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, FOIL_INK);
     visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, FOCUS_SILVER);
     visuals.widgets.hovered.corner_radius = CornerRadius::same(10);
 
-    visuals.widgets.active.bg_fill = Color32::from_rgb(38, 37, 48);
-    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
+    visuals.widgets.active.bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 215);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, FOIL_INK);
     visuals.widgets.active.bg_stroke = Stroke::new(1.5_f32, FOCUS_SILVER);
     visuals.widgets.active.corner_radius = CornerRadius::same(10);
 
     visuals.window_corner_radius = CornerRadius::same(16);
-    visuals.text_cursor.stroke = Stroke::new(1.5_f32, FOCUS_SILVER);
+    visuals.text_cursor.stroke = Stroke::new(1.5_f32, FOIL_INK);
 
     let mut style = (*ctx.style()).clone();
     style.visuals = visuals;
     style.spacing.item_spacing = Vec2::new(8.0, 6.0);
     style.spacing.button_padding = Vec2::new(10.0, 5.0);
-    // 占位文字颜色 #6c6b78
-    let _ = TEXT_PLACEHOLDER;
     ctx.set_style(style);
 }
