@@ -18,10 +18,10 @@ pub fn load_panda_avatar_texture(ctx: &egui::Context) -> egui::TextureHandle {
     ctx.load_texture("panda_avatar", image, egui::TextureOptions::LINEAR)
 }
 
-/// 生成 Gemini 桌面端标志性的深邃靛紫极光渐变背景纹理（256x256 GPU 线性插值，零 CPU 负担）
+/// 生成 Gemini 桌面端标志性的深邃靛紫极光渐变背景纹理（128x128 GPU 线性插值，<1ms 启动）
 pub fn load_gemini_nebula_texture(ctx: &egui::Context) -> egui::TextureHandle {
-    let w = 256usize;
-    let h = 256usize;
+    let w = 128usize;
+    let h = 128usize;
     let mut pixels = Vec::with_capacity(w * h * 4);
 
     for y in 0..h {

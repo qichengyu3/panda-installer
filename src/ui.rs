@@ -59,6 +59,7 @@ pub struct InstallerApp {
     apply_install_dir: bool,
     create_shortcut_for_zip: bool,
     items: Vec<AppItem>,
+    pkg_scan_rx: Option<Receiver<Vec<AppItem>>>,
     search_query: String,
     selected_category: String,
     worker: Option<InstallHandle>,
@@ -109,7 +110,6 @@ impl InstallerApp {
         let packages_dir = resolve_default_packages_dir();
         let cfg_path = config_path_for_packages_dir(&packages_dir);
         let saved = load_saved_config(&cfg_path);
-        let items = scan_packages_dir(&packages_dir, &saved, &saved.install_dir);
         let panda_avatar = load_panda_avatar_texture(&cc.egui_ctx);
         let nebula_bg = load_gemini_nebula_texture(&cc.egui_ctx);
 
@@ -121,7 +121,8 @@ impl InstallerApp {
             install_dir: saved.install_dir,
             apply_install_dir: saved.apply_install_dir,
             create_shortcut_for_zip: saved.create_desktop_shortcut_for_zip,
-            items,
+            items: Vec::new(),
+            pkg_scan_rx: None,
             search_query: String::new(),
             selected_category: "全部".to_string(),
             worker: None,
@@ -155,11 +156,8 @@ impl InstallerApp {
             last_logical_size: None,
             ui_zoom: initial_zoom,
         };
-        app.logs.push(format!(
-            "已加载目录: {}（共发现 {} 个安装包）",
-            app.packages_dir.display(),
-            app.items.len()
-        ));
+        // 异步启动首次扫描：主线程零阻塞，窗口瞬间弹出
+        app.trigger_packages_scan(false);
         app
     }
 
@@ -168,16 +166,26 @@ impl InstallerApp {
     }
 
     fn rescan_packages(&mut self) {
-        let cfg_path = config_path_for_packages_dir(&self.packages_dir);
-        let saved = load_saved_config(&cfg_path);
-        self.items = scan_packages_dir(&self.packages_dir, &saved, &self.install_dir);
-        self.selected_category = "全部".to_string();
-        self.logs.push(format!(
-            "重新扫描软件包完成: {}（共 {} 个）",
-            self.packages_dir.display(),
-            self.items.len()
-        ));
-        self.toast_msg = Some(format!("已扫描到 {} 个软件包", self.items.len()));
+        self.trigger_packages_scan(true);
+    }
+
+    fn trigger_packages_scan(&mut self, show_toast: bool) {
+        if self.pkg_scan_rx.is_some() {
+            return;
+        }
+        let dir = self.packages_dir.clone();
+        let install_dir = self.install_dir.clone();
+        let (tx, rx) = mpsc::channel();
+        self.pkg_scan_rx = Some(rx);
+        if show_toast {
+            self.toast_msg = Some("正在扫描软件包...".to_string());
+        }
+        thread::spawn(move || {
+            let cfg_path = config_path_for_packages_dir(&dir);
+            let saved = load_saved_config(&cfg_path);
+            let list = scan_packages_dir(&dir, &saved, &install_dir);
+            let _ = tx.send(list);
+        });
     }
 
     fn trigger_desktop_scan(&mut self) {
@@ -312,6 +320,23 @@ impl InstallerApp {
     }
 
     fn poll_background_tasks(&mut self) {
+        if let Some(rx) = &self.pkg_scan_rx {
+            if let Ok(list) = rx.try_recv() {
+                let cnt = list.len();
+                self.items = list;
+                self.selected_category = "全部".to_string();
+                self.pkg_scan_rx = None;
+                self.logs.push(format!(
+                    "已加载目录: {}（共发现 {} 个安装包）",
+                    self.packages_dir.display(),
+                    cnt
+                ));
+                if self.toast_msg.as_deref() == Some("正在扫描软件包...") {
+                    self.toast_msg = Some(format!("已扫描到 {} 个软件包", cnt));
+                }
+            }
+        }
+
         if let Some(rx) = &self.desktop_scan_rx {
             if let Ok(list) = rx.try_recv() {
                 let count = list.len();
@@ -412,9 +437,7 @@ impl InstallerApp {
         }
         if extract_finished {
             self.extract_worker = None;
-            let cfg_path = config_path_for_packages_dir(&self.packages_dir);
-            let saved = load_saved_config(&cfg_path);
-            self.items = scan_packages_dir(&self.packages_dir, &saved, &self.install_dir);
+            self.trigger_packages_scan(false);
         }
     }
 
@@ -500,8 +523,8 @@ impl eframe::App for InstallerApp {
         });
 
         self.poll_background_tasks();
-        if self.is_busy() || self.desktop_scan_rx.is_some() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(80));
+        if self.is_busy() || self.desktop_scan_rx.is_some() || self.pkg_scan_rx.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(40));
         }
 
         let is_busy = self.is_busy();

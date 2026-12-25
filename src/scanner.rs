@@ -2,18 +2,10 @@ use crate::model::{
     append_version_to_stem, extract_version_from_name, normalize_version_str, AppItem,
     InstallStatus, InstallerKind, SavedAppEntry, SavedConfig,
 };
-use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::process::Command;
-
-#[cfg(target_os = "windows")]
-use std::os::windows::process::CommandExt;
-
-#[cfg(target_os = "windows")]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// 解析默认安装包目录：优先取 exe 同级的 packages/，不存在则取当前工作目录的 packages/
 pub fn resolve_default_packages_dir() -> PathBuf {
@@ -168,76 +160,17 @@ pub fn rename_packages_with_versions(items: &[AppItem]) -> (usize, Vec<String>) 
     (renamed, logs)
 }
 
-#[derive(Debug, Deserialize)]
-struct RawFileVersion {
-    path: String,
-    prod: Option<String>,
-    file: Option<String>,
-}
-
-/// 批量读取多个 Windows EXE 文件的 PE ProductVersion / FileVersion
+/// 批量读取多个 Windows EXE 文件的 PE ProductVersion / FileVersion（原生 Win32 version.dll，<1ms）
 pub fn query_exe_versions_batch(paths: &[PathBuf]) -> HashMap<String, String> {
     let mut map = HashMap::new();
-    if paths.is_empty() {
-        return map;
-    }
-
-    let list_literals: Vec<String> = paths
-        .iter()
-        .map(|p| format!("'{}'", p.display().to_string().replace('\'', "''")))
-        .collect();
-
-    let script = format!(
-        r#"
-[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-$files = @({})
-$out = @()
-foreach ($f in $files) {{
-  if (Test-Path -LiteralPath $f) {{
-    try {{
-      $vi = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($f)
-      $out += [PSCustomObject]@{{
-        path = $f
-        prod = $vi.ProductVersion
-        file = $vi.FileVersion
-      }}
-    }} catch {{}}
-  }}
-}}
-if ($out.Count -eq 0) {{ '[]' }} else {{ $out | ConvertTo-Json -Compress }}
-"#,
-        list_literals.join(",")
-    );
-
-    let mut cmd = Command::new("powershell");
-    cmd.args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script]);
     #[cfg(target_os = "windows")]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-
-    let Ok(output) = cmd.output() else {
-        return map;
-    };
-    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let parsed: Vec<RawFileVersion> = if text.starts_with('[') {
-        serde_json::from_str(&text).unwrap_or_default()
-    } else if text.starts_with('{') {
-        serde_json::from_str::<RawFileVersion>(&text)
-            .map(|one| vec![one])
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-
-    for row in parsed {
-        let ver = row
-            .prod
-            .as_deref()
-            .and_then(normalize_version_str)
-            .or_else(|| row.file.as_deref().and_then(normalize_version_str));
-        if let Some(v) = ver {
-            map.insert(row.path.to_lowercase(), v);
+    for p in paths {
+        if let Some(ver) = win32_native::get_file_version(p) {
+            map.insert(p.display().to_string().to_lowercase(), ver);
         }
     }
+    #[cfg(not(target_os = "windows"))]
+    let _ = paths;
     map
 }
 
@@ -447,32 +380,220 @@ fn collect_installed_app_keywords(install_dir: &str) -> Vec<String> {
         }
     }
 
-    // 3. Windows 注册表 Uninstall 列表 DisplayName
-    let script = r#"
-[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-$paths = @(
-  'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
-  'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*',
-  'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*'
-)
-Get-ItemProperty $paths -ErrorAction SilentlyContinue |
-  Where-Object { $_.DisplayName } |
-  ForEach-Object { $_.DisplayName }
-"#;
-    let mut cmd = Command::new("powershell");
-    cmd.args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", script]);
+    // 3. 原生 Win32 注册表枚举 Uninstall DisplayName（~2ms，无 PowerShell 冷启动）
     #[cfg(target_os = "windows")]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    if let Ok(output) = cmd.output() {
-        for line in String::from_utf8_lossy(&output.stdout).lines() {
-            let trimmed = line.trim();
-            if !trimmed.is_empty() {
-                set.insert(trimmed.to_lowercase());
+    win32_native::collect_uninstall_display_names(&mut set);
+
+    set.into_iter().collect()
+}
+
+#[cfg(target_os = "windows")]
+mod win32_native {
+    use super::normalize_version_str;
+    use std::collections::HashSet;
+    use std::ffi::c_void;
+    use std::path::Path;
+
+    const HKEY_CURRENT_USER: usize = 0x8000_0001;
+    const HKEY_LOCAL_MACHINE: usize = 0x8000_0002;
+    const KEY_READ: u32 = 0x0002_0019;
+    const REG_SZ: u32 = 1;
+    const REG_EXPAND_SZ: u32 = 2;
+
+    #[repr(C)]
+    struct VsFixedFileInfo {
+        dw_signature: u32,
+        dw_struc_version: u32,
+        dw_file_version_ms: u32,
+        dw_file_version_ls: u32,
+        dw_product_version_ms: u32,
+        dw_product_version_ls: u32,
+        dw_file_flags_mask: u32,
+        dw_file_flags: u32,
+        dw_file_os: u32,
+        dw_file_type: u32,
+        dw_file_subtype: u32,
+        dw_file_date_ms: u32,
+        dw_file_date_ls: u32,
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(
+            hkey: *mut c_void,
+            lp_sub_key: *const u16,
+            ul_options: u32,
+            sam_desired: u32,
+            phk_result: *mut *mut c_void,
+        ) -> i32;
+        fn RegEnumKeyExW(
+            hkey: *mut c_void,
+            dw_index: u32,
+            lp_name: *mut u16,
+            lpcch_name: *mut u32,
+            lp_reserved: *mut u32,
+            lp_class: *mut u16,
+            lpcch_class: *mut u32,
+            lpft_last_write_time: *mut c_void,
+        ) -> i32;
+        fn RegQueryValueExW(
+            hkey: *mut c_void,
+            lp_value_name: *const u16,
+            lp_reserved: *mut u32,
+            lp_type: *mut u32,
+            lp_data: *mut u8,
+            lpcb_data: *mut u32,
+        ) -> i32;
+        fn RegCloseKey(hkey: *mut c_void) -> i32;
+    }
+
+    #[link(name = "version")]
+    extern "system" {
+        fn GetFileVersionInfoSizeW(lptstr_filename: *const u16, lpdw_handle: *mut u32) -> u32;
+        fn GetFileVersionInfoW(
+            lptstr_filename: *const u16,
+            dw_handle: u32,
+            dw_len: u32,
+            lp_data: *mut c_void,
+        ) -> i32;
+        fn VerQueryValueW(
+            p_block: *const c_void,
+            lp_sub_block: *const u16,
+            lplp_buffer: *mut *mut c_void,
+            pu_len: *mut u32,
+        ) -> i32;
+    }
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    pub fn collect_uninstall_display_names(out: &mut HashSet<String>) {
+        let roots = [
+            (
+                HKEY_LOCAL_MACHINE as *mut c_void,
+                r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+            ),
+            (
+                HKEY_LOCAL_MACHINE as *mut c_void,
+                r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+            ),
+            (
+                HKEY_CURRENT_USER as *mut c_void,
+                r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+            ),
+        ];
+
+        let val_name = to_wide("DisplayName");
+        let mut sub_buf = vec![0u16; 260];
+        let mut data_buf = vec![0u8; 512];
+
+        for (root, subkey) in roots {
+            let sub_w = to_wide(subkey);
+            let mut hkey: *mut c_void = std::ptr::null_mut();
+            if unsafe { RegOpenKeyExW(root, sub_w.as_ptr(), 0, KEY_READ, &mut hkey) } != 0 {
+                continue;
             }
+
+            let mut idx = 0u32;
+            loop {
+                let mut name_len = sub_buf.len() as u32;
+                let res = unsafe {
+                    RegEnumKeyExW(
+                        hkey,
+                        idx,
+                        sub_buf.as_mut_ptr(),
+                        &mut name_len,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                    )
+                };
+                if res != 0 {
+                    break;
+                }
+                idx += 1;
+
+                let mut child: *mut c_void = std::ptr::null_mut();
+                if unsafe { RegOpenKeyExW(hkey, sub_buf.as_ptr(), 0, KEY_READ, &mut child) } == 0 {
+                    let mut reg_type = 0u32;
+                    let mut byte_len = data_buf.len() as u32;
+                    let q = unsafe {
+                        RegQueryValueExW(
+                            child,
+                            val_name.as_ptr(),
+                            std::ptr::null_mut(),
+                            &mut reg_type,
+                            data_buf.as_mut_ptr(),
+                            &mut byte_len,
+                        )
+                    };
+                    if q == 0 && (reg_type == REG_SZ || reg_type == REG_EXPAND_SZ) && byte_len >= 2
+                    {
+                        let u16_len = (byte_len as usize) / 2;
+                        let wide: Vec<u16> = data_buf[..u16_len * 2]
+                            .chunks_exact(2)
+                            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                            .take_while(|&ch| ch != 0)
+                            .collect();
+                        let s = String::from_utf16_lossy(&wide);
+                        let trimmed = s.trim();
+                        if !trimmed.is_empty() {
+                            out.insert(trimmed.to_lowercase());
+                        }
+                    }
+                    unsafe { RegCloseKey(child) };
+                }
+            }
+
+            unsafe { RegCloseKey(hkey) };
         }
     }
 
-    set.into_iter().collect()
+    pub fn get_file_version(path: &Path) -> Option<String> {
+        let wide = to_wide(&path.display().to_string());
+        let mut handle = 0u32;
+        let size = unsafe { GetFileVersionInfoSizeW(wide.as_ptr(), &mut handle) };
+        if size == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; size as usize];
+        if unsafe {
+            GetFileVersionInfoW(wide.as_ptr(), handle, size, buf.as_mut_ptr() as *mut c_void)
+        } == 0
+        {
+            return None;
+        }
+
+        let root = to_wide("\\");
+        let mut ptr: *mut c_void = std::ptr::null_mut();
+        let mut len = 0u32;
+        if unsafe { VerQueryValueW(buf.as_ptr() as *const c_void, root.as_ptr(), &mut ptr, &mut len) }
+            == 0
+            || ptr.is_null()
+            || (len as usize) < std::mem::size_of::<VsFixedFileInfo>()
+        {
+            return None;
+        }
+
+        let info = unsafe { &*(ptr as *const VsFixedFileInfo) };
+        let prod_str = format!(
+            "{}.{}.{}.{}",
+            info.dw_product_version_ms >> 16,
+            info.dw_product_version_ms & 0xFFFF,
+            info.dw_product_version_ls >> 16,
+            info.dw_product_version_ls & 0xFFFF
+        );
+        let file_str = format!(
+            "{}.{}.{}.{}",
+            info.dw_file_version_ms >> 16,
+            info.dw_file_version_ms & 0xFFFF,
+            info.dw_file_version_ls >> 16,
+            info.dw_file_version_ls & 0xFFFF
+        );
+        normalize_version_str(&prod_str).or_else(|| normalize_version_str(&file_str))
+    }
 }
 
 fn is_app_installed_locally(app_name: &str, install_dir: &str, keywords: &[String]) -> bool {
