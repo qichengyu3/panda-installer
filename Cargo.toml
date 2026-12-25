@@ -1,6 +1,6 @@
 [package]
 name = "win-installer"
-version = "0.4.10"
+version = "0.5.0"
 edition = "2021"
 description = "Windows 10/11 原生离线一键软件安装器"
 

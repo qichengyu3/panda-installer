@@ -51,6 +51,16 @@ enum DesktopFilter {
     ShortcutsOnly,
 }
 
+#[derive(Debug, Clone)]
+struct CompletionModal {
+    title: String,
+    subtitle: String,
+    success: usize,
+    failed: usize,
+    skipped: usize,
+    is_extract: bool,
+}
+
 pub struct InstallerApp {
     active_tab: ActiveTab,
     panda_avatar: egui::TextureHandle,
@@ -82,6 +92,7 @@ pub struct InstallerApp {
     desktop_search: String,
     extract_category: String,
     move_instead_of_copy: bool,
+    fast_pack_store: bool,
     extract_worker: Option<ExtractHandle>,
     total_to_extract: usize,
     extracted_count: usize,
@@ -103,6 +114,7 @@ pub struct InstallerApp {
     ui_zoom: f32,
     logs: VecDeque<String>,
     toast_msg: Option<String>,
+    completion_modal: Option<CompletionModal>,
     show_logs: bool,
 }
 
@@ -151,6 +163,7 @@ impl InstallerApp {
             desktop_search: String::new(),
             extract_category: "桌面提取".to_string(),
             move_instead_of_copy: false,
+            fast_pack_store: true,
             extract_worker: None,
             total_to_extract: 0,
             extracted_count: 0,
@@ -159,6 +172,7 @@ impl InstallerApp {
 
             logs: VecDeque::with_capacity(64),
             toast_msg: None,
+            completion_modal: None,
             show_logs: false,
             window_title,
             window_state_path,
@@ -336,6 +350,7 @@ impl InstallerApp {
             self.packages_dir.clone(),
             self.extract_category.clone(),
             self.move_instead_of_copy,
+            self.fast_pack_store,
         );
         self.extract_worker = Some(handle);
     }
@@ -411,6 +426,14 @@ impl InstallerApp {
                             "安装完成：成功 {} · 失败 {} · 跳过 {}",
                             success, failed, skipped
                         ));
+                        self.completion_modal = Some(CompletionModal {
+                            title: "批量安装完成".to_string(),
+                            subtitle: format!("安装目标目录：{}", self.install_dir),
+                            success,
+                            failed,
+                            skipped,
+                            is_extract: false,
+                        });
                         install_finished = true;
                     }
                 }
@@ -458,6 +481,22 @@ impl InstallerApp {
                             "提取完成：成功 {} · 失败 {} · 跳过 {}",
                             success, failed, skipped
                         ));
+                        let dest_display = if self.extract_category.trim().is_empty() {
+                            self.packages_dir.display().to_string()
+                        } else {
+                            self.packages_dir
+                                .join(self.extract_category.trim())
+                                .display()
+                                .to_string()
+                        };
+                        self.completion_modal = Some(CompletionModal {
+                            title: "桌面提取完成！".to_string(),
+                            subtitle: format!("已收录到：{}", dest_display),
+                            success,
+                            failed,
+                            skipped,
+                            is_extract: true,
+                        });
                         extract_finished = true;
                     }
                 }
@@ -695,6 +734,9 @@ impl eframe::App for InstallerApp {
                         }
                     });
             });
+
+        // 提取/安装完成居中毛玻璃提示弹窗
+        self.render_completion_modal(ctx);
     }
 }
 
@@ -1040,6 +1082,21 @@ impl InstallerApp {
                         });
 
                         ui.add_enabled_ui(!is_busy, |ui| {
+                            if capsule_chip(
+                                ui,
+                                if self.fast_pack_store {
+                                    "极速打包 · 开"
+                                } else {
+                                    "省空间压缩"
+                                },
+                                self.fast_pack_store,
+                            )
+                            .on_hover_text("开启极速打包直接跑满 SSD 速度（比压缩快 5~10 倍）")
+                            .clicked()
+                            {
+                                self.fast_pack_store = !self.fast_pack_store;
+                            }
+
                             if capsule_chip(
                                 ui,
                                 if self.move_instead_of_copy {
@@ -1504,14 +1561,7 @@ impl InstallerApp {
             };
 
             let bar_w = (ui.available_width() - 125.0).max(110.0);
-            ui.add(
-                egui::ProgressBar::new(progress)
-                    .desired_width(bar_w)
-                    .fill(GEMINI_INDIGO)
-                    .corner_radius(CornerRadius::same(99))
-                    .text(RichText::new(text).size(11.5).color(GEMINI_TEXT))
-                    .animate(is_running),
-            );
+            aurora_progress_bar(ui, progress, bar_w, &text, is_running);
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let t = if self.show_logs { "收起日志" } else { "日志" };
@@ -1571,14 +1621,7 @@ impl InstallerApp {
             };
 
             let bar_w = (ui.available_width() - 125.0).max(110.0);
-            ui.add(
-                egui::ProgressBar::new(progress)
-                    .desired_width(bar_w)
-                    .fill(GEMINI_INDIGO)
-                    .corner_radius(CornerRadius::same(99))
-                    .text(RichText::new(text).size(11.5).color(GEMINI_TEXT))
-                    .animate(is_extracting),
-            );
+            aurora_progress_bar(ui, progress, bar_w, &text, is_extracting);
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let t = if self.show_logs { "收起日志" } else { "日志" };
@@ -1590,6 +1633,134 @@ impl InstallerApp {
                 }
             });
         });
+    }
+
+    fn render_completion_modal(&mut self, ctx: &egui::Context) {
+        let Some(modal) = self.completion_modal.clone() else {
+            return;
+        };
+
+        let mut close_now = false;
+        let mut goto_install = false;
+        let mut open_dir = false;
+
+        let screen = ctx.screen_rect();
+        egui::Area::new(egui::Id::new("completion_modal_backdrop"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let (_, resp) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+                ui.painter().rect_filled(
+                    screen,
+                    CornerRadius::ZERO,
+                    Color32::from_rgba_premultiplied(8, 9, 14, 150),
+                );
+                if resp.clicked() {
+                    close_now = true;
+                }
+            });
+
+        egui::Window::new("completion_modal_card")
+            .order(egui::Order::Tooltip)
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .fixed_size(Vec2::new(380.0, 225.0))
+            .frame(
+                egui::Frame::NONE
+                    .fill(Color32::from_rgba_premultiplied(24, 26, 38, 242))
+                    .corner_radius(CornerRadius::same(22))
+                    .stroke(Stroke::new(
+                        1.2_f32,
+                        Color32::from_rgba_premultiplied(128, 148, 220, 155),
+                    ))
+                    .inner_margin(Margin::symmetric(24, 20)),
+            )
+            .show(ctx, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add(egui::Image::new((
+                        self.panda_avatar.id(),
+                        Vec2::splat(52.0),
+                    )));
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new(&modal.title)
+                            .size(18.0)
+                            .strong()
+                            .color(GEMINI_TEXT),
+                    );
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&modal.subtitle)
+                                .monospace()
+                                .size(11.5)
+                                .color(GEMINI_MUTED),
+                        )
+                        .truncate(),
+                    );
+                    ui.add_space(14.0);
+
+                    ui.horizontal(|ui| {
+                        let row_w = 240.0;
+                        let pad = ((ui.available_width() - row_w) * 0.5).max(0.0);
+                        ui.add_space(pad);
+                        status_pill(
+                            ui,
+                            &format!("成功 {}", modal.success),
+                            Color32::from_rgba_premultiplied(22, 72, 44, 125),
+                            GEMINI_GREEN,
+                            Color32::from_rgba_premultiplied(74, 146, 98, 150),
+                        );
+                        status_pill(
+                            ui,
+                            &format!("失败 {}", modal.failed),
+                            Color32::from_rgba_premultiplied(88, 28, 26, 120),
+                            GEMINI_RED,
+                            Color32::from_rgba_premultiplied(178, 76, 72, 150),
+                        );
+                        status_pill(
+                            ui,
+                            &format!("跳过 {}", modal.skipped),
+                            Color32::from_rgba_premultiplied(74, 54, 18, 110),
+                            GEMINI_AMBER,
+                            Color32::from_rgba_premultiplied(148, 116, 46, 140),
+                        );
+                    });
+
+                    ui.add_space(18.0);
+
+                    ui.horizontal(|ui| {
+                        let btn_row_w = if modal.is_extract { 295.0 } else { 195.0 };
+                        let pad = ((ui.available_width() - btn_row_w) * 0.5).max(0.0);
+                        ui.add_space(pad);
+                        if modal.is_extract
+                            && gemini_primary_pill(ui, "去装机列表", true).clicked()
+                        {
+                            goto_install = true;
+                            close_now = true;
+                        }
+                        if capsule_chip(ui, "打开目录", false).clicked() {
+                            open_dir = true;
+                        }
+                        if capsule_chip(ui, "知道了", false).clicked() {
+                            close_now = true;
+                        }
+                    });
+                });
+            });
+
+        if open_dir {
+            let _ = std::fs::create_dir_all(&self.packages_dir);
+            let _ = Command::new("explorer").arg(&self.packages_dir).spawn();
+        }
+        if goto_install {
+            self.active_tab = ActiveTab::InstallList;
+        }
+        if close_now {
+            self.completion_modal = None;
+        }
     }
 }
 
@@ -1657,6 +1828,140 @@ fn danger_pill(ui: &mut egui::Ui, label: &str) -> egui::Response {
         .corner_radius(CornerRadius::same(99))
         .min_size(Vec2::new(92.0, 34.0));
     ui.add(btn)
+}
+
+/// 炫酷「双光束交叉向前」极光进度条
+fn aurora_progress_bar(
+    ui: &mut egui::Ui,
+    progress: f32,
+    width: f32,
+    text: &str,
+    active: bool,
+) {
+    let desired = Vec2::new(width.max(120.0), 26.0);
+    let (rect, _resp) = ui.allocate_exact_size(desired, egui::Sense::hover());
+    let painter = ui.painter();
+    let radius = CornerRadius::same(99);
+
+    painter.rect_filled(rect, radius, GEMINI_SURFACE_DEEP);
+    painter.rect_stroke(
+        rect,
+        radius,
+        Stroke::new(1.0_f32, GEMINI_BORDER),
+        egui::StrokeKind::Inside,
+    );
+
+    let clamped = progress.clamp(0.0, 1.0);
+    if clamped > 0.005 {
+        let fill_w = (rect.width() * clamped).max(20.0).min(rect.width());
+        let fill_rect = egui::Rect::from_min_size(rect.min, Vec2::new(fill_w, rect.height()));
+        let clip = painter.with_clip_rect(fill_rect);
+
+        let segs = 16;
+        let sw = fill_rect.width() / segs as f32;
+        for i in 0..segs {
+            let u = (i as f32 + 0.5) / segs as f32;
+            let x0 = fill_rect.min.x + i as f32 * sw;
+            let x1 = if i + 1 == segs {
+                fill_rect.max.x
+            } else {
+                x0 + sw + 0.5
+            };
+            let sr = egui::Rect::from_min_max(
+                egui::pos2(x0, fill_rect.min.y),
+                egui::pos2(x1, fill_rect.max.y),
+            );
+            let r = (92.0 + u * 64.0) as u8;
+            let g = (112.0 + u * 78.0) as u8;
+            let b = (232.0 + u * 23.0) as u8;
+            clip.rect_filled(sr, CornerRadius::ZERO, Color32::from_rgb(r, g, b));
+        }
+
+        if active {
+            ui.ctx().request_repaint_after(Duration::from_millis(25));
+            let t = ui.ctx().input(|i| i.time) as f32;
+            let span = fill_rect.width() + 120.0;
+            let h = fill_rect.height();
+
+            for k in 0..3 {
+                let phase_a = ((t * 170.0 + k as f32 * (span / 3.0)) % span) - 60.0;
+                let cx_a = fill_rect.min.x + phase_a;
+                let tilt = h * 0.72;
+                clip.line_segment(
+                    [
+                        egui::pos2(cx_a - tilt, fill_rect.min.y - 2.0),
+                        egui::pos2(cx_a + tilt, fill_rect.max.y + 2.0),
+                    ],
+                    Stroke::new(
+                        8.0_f32,
+                        Color32::from_rgba_unmultiplied(210, 232, 255, 88),
+                    ),
+                );
+                clip.line_segment(
+                    [
+                        egui::pos2(cx_a - tilt, fill_rect.min.y - 2.0),
+                        egui::pos2(cx_a + tilt, fill_rect.max.y + 2.0),
+                    ],
+                    Stroke::new(
+                        2.5_f32,
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 175),
+                    ),
+                );
+
+                let phase_b = ((t * 235.0 + k as f32 * (span / 3.0) + 45.0) % span) - 60.0;
+                let cx_b = fill_rect.min.x + phase_b;
+                clip.line_segment(
+                    [
+                        egui::pos2(cx_b + tilt, fill_rect.min.y - 2.0),
+                        egui::pos2(cx_b - tilt, fill_rect.max.y + 2.0),
+                    ],
+                    Stroke::new(
+                        7.0_f32,
+                        Color32::from_rgba_unmultiplied(186, 168, 255, 92),
+                    ),
+                );
+                clip.line_segment(
+                    [
+                        egui::pos2(cx_b + tilt, fill_rect.min.y - 2.0),
+                        egui::pos2(cx_b - tilt, fill_rect.max.y + 2.0),
+                    ],
+                    Stroke::new(
+                        2.0_f32,
+                        Color32::from_rgba_unmultiplied(240, 236, 255, 165),
+                    ),
+                );
+            }
+
+            let head_x = fill_rect.max.x;
+            clip.circle_filled(
+                egui::pos2(head_x - 3.0, fill_rect.center().y),
+                h * 0.65,
+                Color32::from_rgba_unmultiplied(230, 242, 255, 120),
+            );
+        }
+
+        painter.rect_stroke(
+            fill_rect,
+            radius,
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(210, 224, 255, 120)),
+            egui::StrokeKind::Inside,
+        );
+    }
+
+    painter.text(
+        rect.center() + Vec2::new(0.0, 1.0),
+        egui::Align2::CENTER_CENTER,
+        text,
+        egui::FontId::monospace(11.5),
+        Color32::from_rgba_unmultiplied(8, 10, 18, 170),
+    );
+    painter.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        text,
+        egui::FontId::monospace(11.5),
+        Color32::from_rgb(245, 247, 255),
+    );
 }
 
 fn tag_pill(ui: &mut egui::Ui, text: &str, fg: Color32) -> egui::Response {

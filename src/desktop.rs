@@ -4,7 +4,7 @@ use chrono::Local;
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -389,6 +389,7 @@ pub fn start_extract_queue(
     packages_dir: PathBuf,
     category_subdir: String,
     move_installers: bool,
+    fast_pack_store: bool,
 ) -> ExtractHandle {
     let (tx, rx) = mpsc::channel();
     let stop_all = Arc::new(AtomicBool::new(false));
@@ -463,6 +464,7 @@ pub fn start_extract_queue(
                     main_exe_rel,
                     item.size_bytes,
                     &part_path,
+                    fast_pack_store,
                     &stop_flag,
                     &tx,
                 )
@@ -653,6 +655,7 @@ fn pack_dir_to_zip(
     main_exe_rel: &str,
     estimated_total_bytes: u64,
     dest_zip: &Path,
+    fast_pack_store: bool,
     stop_flag: &Arc<AtomicBool>,
     tx: &Sender<ExtractEvent>,
 ) -> Result<(), String> {
@@ -663,26 +666,33 @@ fn pack_dir_to_zip(
         .to_string();
     send_log(
         tx,
-        format!("正在将目录打包为 ZIP: {}", app_dir.display()),
+        format!(
+            "正在{}打包目录为 ZIP: {}",
+            if fast_pack_store { "极速" } else { "压缩" },
+            app_dir.display()
+        ),
     );
 
     let out_file = File::create(dest_zip).map_err(|e| format!("创建 ZIP 失败: {}", e))?;
-    let mut zip_writer = zip::ZipWriter::new(out_file);
-    // 使用轻量 Deflated(1)：大幅加快打包速度同时兼顾压缩率
-    let file_opts = SimpleFileOptions::default()
+    // 4MB 写缓冲大幅减少磁盘系统调用，跑满 SSD 顺序写入吞吐
+    let buffered_out = BufWriter::with_capacity(4 * 1024 * 1024, out_file);
+    let mut zip_writer = zip::ZipWriter::new(buffered_out);
+
+    let store_opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    let deflate_opts = SimpleFileOptions::default()
         .compression_method(CompressionMethod::Deflated)
         .compression_level(Some(1));
 
     // 写入主程序入口相对路径标记，方便重装解压时 100% 精准建桌面快捷方式
     zip_writer
-        .start_file(PANDA_MAIN_MARKER, file_opts)
+        .start_file(PANDA_MAIN_MARKER, store_opts)
         .map_err(|e| format!("写入入口标记失败: {}", e))?;
     zip_writer
         .write_all(main_exe_rel.as_bytes())
         .map_err(|e| format!("写入入口标记失败: {}", e))?;
 
     let mut stack = vec![app_dir.to_path_buf()];
-    let mut buf = vec![0u8; 256 * 1024];
+    let mut buf = vec![0u8; 1024 * 1024];
     let mut skipped_locked = 0usize;
     let mut processed_bytes = 0u64;
     let total_est = estimated_total_bytes.max(1);
@@ -723,8 +733,15 @@ fn pack_dir_to_zip(
                 continue;
             };
 
+            // 极速模式全部 Stored 直存（零 CPU 压缩开销）；省空间模式也自动对已压缩媒体/归档跳过重复压缩
+            let opts = if fast_pack_store || is_already_compressed_ext(&path) {
+                store_opts
+            } else {
+                deflate_opts
+            };
+
             zip_writer
-                .start_file(&rel_str, file_opts)
+                .start_file(&rel_str, opts)
                 .map_err(|e| format!("添加 ZIP 文件失败 ({}): {}", rel_str, e))?;
 
             loop {
@@ -738,7 +755,7 @@ fn pack_dir_to_zip(
                             .write_all(&buf[..n])
                             .map_err(|e| format!("写入 ZIP 数据失败: {}", e))?;
                         processed_bytes += n as u64;
-                        if last_report.elapsed().as_millis() >= 120 {
+                        if last_report.elapsed().as_millis() >= 80 {
                             let frac = (processed_bytes as f32 / total_est as f32).clamp(0.0, 0.99);
                             let _ = tx.send(ExtractEvent::Progress {
                                 item_frac: frac,
@@ -760,9 +777,12 @@ fn pack_dir_to_zip(
         }
     }
 
-    zip_writer
+    let mut finished_buf = zip_writer
         .finish()
         .map_err(|e| format!("封包完成失败: {}", e))?;
+    finished_buf
+        .flush()
+        .map_err(|e| format!("刷盘写入失败: {}", e))?;
 
     if skipped_locked > 0 {
         send_log(
@@ -771,6 +791,37 @@ fn pack_dir_to_zip(
         );
     }
     Ok(())
+}
+
+fn is_already_compressed_ext(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "asar"
+            | "pak"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "webp"
+            | "gif"
+            | "mp3"
+            | "mp4"
+            | "wav"
+            | "ogg"
+            | "zip"
+            | "7z"
+            | "rar"
+            | "gz"
+            | "br"
+            | "zst"
+            | "woff"
+            | "woff2"
+            | "cab"
+            | "msi"
+            | "pdf"
+    )
 }
 
 /// 解析用户桌面、公共桌面、下载目录
