@@ -196,7 +196,17 @@ pub mod win_pos {
 
     const SWP_NOSIZE: u32 = 0x0001;
     const SWP_NOZORDER: u32 = 0x0004;
+    const SWP_NOACTIVATE: u32 = 0x0010;
     const MONITOR_DEFAULTTONULL: u32 = 0;
+    const MONITOR_DEFAULTTONEAREST: u32 = 2;
+
+    #[repr(C)]
+    struct MonitorInfo {
+        cb_size: u32,
+        rc_monitor: Rect,
+        rc_work: Rect,
+        dw_flags: u32,
+    }
 
     #[link(name = "user32")]
     extern "system" {
@@ -204,6 +214,9 @@ pub mod win_pos {
         fn GetWindowRect(hwnd: *mut c_void, lp_rect: *mut Rect) -> i32;
         fn IsIconic(hwnd: *mut c_void) -> i32;
         fn MonitorFromPoint(pt: Point, dw_flags: u32) -> *mut c_void;
+        fn MonitorFromWindow(hwnd: *mut c_void, dw_flags: u32) -> *mut c_void;
+        fn GetMonitorInfoW(h_monitor: *mut c_void, lpmi: *mut MonitorInfo) -> i32;
+        fn GetDpiForWindow(hwnd: *mut c_void) -> u32;
         fn SetWindowPos(
             hwnd: *mut c_void,
             hwnd_insert_after: *mut c_void,
@@ -213,6 +226,84 @@ pub mod win_pos {
             cy: i32,
             u_flags: u32,
         ) -> i32;
+    }
+
+    /// 获取当前窗口所在显示器的真实 DPI（96=100%, 144=150%, 192=200%）
+    pub fn get_window_dpi(title: &str) -> Option<u32> {
+        let hwnd = find_app_hwnd(title);
+        if hwnd.is_null() {
+            return None;
+        }
+        let dpi = unsafe { GetDpiForWindow(hwnd) };
+        if dpi >= 72 {
+            Some(dpi)
+        } else {
+            None
+        }
+    }
+
+    /// 跨不同 DPI 显示器拖动后，按目标屏幕真实 DPI 重新校准物理窗口尺寸并限制不超出当前屏幕工作区
+    pub fn fit_window_to_current_monitor(
+        title: &str,
+        logical_w: f32,
+        logical_h: f32,
+    ) -> bool {
+        let hwnd = find_app_hwnd(title);
+        if hwnd.is_null() {
+            return false;
+        }
+        unsafe {
+            if IsIconic(hwnd) != 0 {
+                return false;
+            }
+            let dpi = GetDpiForWindow(hwnd).max(96) as f32;
+            let scale = dpi / 96.0;
+
+            let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            if hmon.is_null() {
+                return false;
+            }
+            let mut mi = MonitorInfo {
+                cb_size: std::mem::size_of::<MonitorInfo>() as u32,
+                rc_monitor: Rect::default(),
+                rc_work: Rect::default(),
+                dw_flags: 0,
+            };
+            if GetMonitorInfoW(hmon, &mut mi) == 0 {
+                return false;
+            }
+
+            let work_w = (mi.rc_work.right - mi.rc_work.left).max(640);
+            let work_h = (mi.rc_work.bottom - mi.rc_work.top).max(460);
+
+            let max_w = ((work_w as f32) * 0.90) as i32;
+            let max_h = ((work_h as f32) * 0.88) as i32;
+
+            let target_w = ((logical_w * scale).round() as i32).clamp(640, max_w.max(640));
+            let target_h = ((logical_h * scale).round() as i32).clamp(460, max_h.max(460));
+
+            let mut cur = Rect::default();
+            if GetWindowRect(hwnd, &mut cur) == 0 {
+                return false;
+            }
+
+            let new_x = cur
+                .left
+                .clamp(mi.rc_work.left, (mi.rc_work.right - target_w).max(mi.rc_work.left));
+            let new_y = cur
+                .top
+                .clamp(mi.rc_work.top, (mi.rc_work.bottom - target_h).max(mi.rc_work.top));
+
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                new_x,
+                new_y,
+                target_w,
+                target_h,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            ) != 0
+        }
     }
 
     #[repr(C)]

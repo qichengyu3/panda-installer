@@ -90,6 +90,9 @@ pub struct InstallerApp {
     pending_restore_pos: Option<(i32, i32)>,
     last_phys_pos: Option<(i32, i32)>,
     last_logical_size: Option<[f32; 2]>,
+    preferred_logical_size: [f32; 2],
+    last_window_dpi: Option<u32>,
+    pending_dpi_refit: bool,
     ui_zoom: f32,
     logs: Vec<String>,
     toast_msg: Option<String>,
@@ -154,6 +157,9 @@ impl InstallerApp {
             pending_restore_pos,
             last_phys_pos: None,
             last_logical_size: None,
+            preferred_logical_size: [840.0, 560.0],
+            last_window_dpi: None,
+            pending_dpi_refit: false,
             ui_zoom: initial_zoom,
         };
         // 异步启动首次扫描：主线程零阻塞，窗口瞬间弹出
@@ -497,11 +503,36 @@ impl eframe::App for InstallerApp {
             }
         }
 
-        // 启动首帧通过 Win32 物理坐标一次性恢复上次关闭前的显示器位置
+        // 启动首帧通过 Win32 物理坐标一次性恢复上次关闭前的显示器位置，并按目标屏 DPI 校准尺寸
         if let Some((px, py)) = self.pending_restore_pos.take() {
             #[cfg(target_os = "windows")]
             {
-                let _ = crate::model::win_pos::restore_physical_pos(&self.window_title, px, py);
+                if crate::model::win_pos::restore_physical_pos(&self.window_title, px, py) {
+                    self.pending_dpi_refit = true;
+                }
+            }
+        }
+
+        // 监测跨屏 DPI 变化（如 4K 150% <-> 竖屏 2K 100%）：松手后自动按新屏 DPI 校准尺寸，绝不滚雪球变大
+        #[cfg(target_os = "windows")]
+        {
+            if let Some(cur_dpi) = crate::model::win_pos::get_window_dpi(&self.window_title) {
+                if let Some(prev_dpi) = self.last_window_dpi {
+                    if prev_dpi != cur_dpi {
+                        self.pending_dpi_refit = true;
+                    }
+                }
+                self.last_window_dpi = Some(cur_dpi);
+            }
+            let pointer_down = ctx.input(|i| i.pointer.any_down());
+            if self.pending_dpi_refit && !pointer_down {
+                self.pending_dpi_refit = false;
+                let [w, h] = self.preferred_logical_size;
+                let _ = crate::model::win_pos::fit_window_to_current_monitor(
+                    &self.window_title,
+                    w,
+                    h,
+                );
             }
         }
 
@@ -511,12 +542,13 @@ impl eframe::App for InstallerApp {
         }
         ctx.input(|i| {
             let vp = i.viewport();
-            if !vp.minimized.unwrap_or(false) {
+            if !vp.minimized.unwrap_or(false) && !self.pending_dpi_refit {
                 if let Some(inner) = vp.inner_rect {
                     let w = inner.width() * self.ui_zoom;
                     let h = inner.height() * self.ui_zoom;
-                    if w >= 400.0 && h >= 300.0 {
+                    if (640.0..=1800.0).contains(&w) && (440.0..=1200.0).contains(&h) {
                         self.last_logical_size = Some([w, h]);
+                        self.preferred_logical_size = [w, h];
                     }
                 }
             }
@@ -670,10 +702,19 @@ impl InstallerApp {
                     ui,
                     &format!("{}%", (self.ui_zoom * 100.0).round() as i32),
                 )
-                .on_hover_text("点击重置默认缩放")
+                .on_hover_text("点击重置默认缩放与窗口尺寸")
                 .clicked()
                 {
                     self.ui_zoom = 0.92;
+                    self.preferred_logical_size = [840.0, 560.0];
+                    #[cfg(target_os = "windows")]
+                    {
+                        let _ = crate::model::win_pos::fit_window_to_current_monitor(
+                            &self.window_title,
+                            840.0,
+                            560.0,
+                        );
+                    }
                 }
                 if mini_chip(ui, "-").on_hover_text("缩小界面").clicked() {
                     self.ui_zoom = (self.ui_zoom - 0.08).max(0.70);
