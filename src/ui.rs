@@ -1348,22 +1348,59 @@ impl InstallerApp {
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| match &item.status {
                                         ExtractStatus::Pending => {
-                                            tag_pill(ui, "可提取", GEMINI_MUTED);
+                                            status_pill(
+                                                ui,
+                                                "可提取",
+                                                Color32::from_rgba_premultiplied(24, 48, 86, 108),
+                                                GEMINI_BLUE,
+                                                Color32::from_rgba_premultiplied(78, 114, 178, 135),
+                                            );
                                         }
                                         ExtractStatus::AlreadyExists => {
-                                            tag_pill(ui, "已有", GEMINI_BLUE);
+                                            status_pill(
+                                                ui,
+                                                "已有",
+                                                Color32::from_rgba_premultiplied(74, 54, 18, 96),
+                                                GEMINI_AMBER,
+                                                Color32::from_rgba_premultiplied(148, 116, 46, 125),
+                                            );
                                         }
                                         ExtractStatus::Extracting => {
-                                            tag_pill(ui, "提取中", GEMINI_BLUE);
+                                            status_pill(
+                                                ui,
+                                                "提取中",
+                                                Color32::from_rgba_premultiplied(48, 54, 118, 120),
+                                                Color32::from_rgb(196, 206, 255),
+                                                Color32::from_rgba_premultiplied(118, 134, 245, 160),
+                                            );
                                         }
                                         ExtractStatus::Done => {
-                                            tag_pill(ui, "已提取", GEMINI_GREEN);
+                                            status_pill(
+                                                ui,
+                                                "已提取",
+                                                Color32::from_rgba_premultiplied(22, 72, 44, 110),
+                                                GEMINI_GREEN,
+                                                Color32::from_rgba_premultiplied(74, 146, 98, 140),
+                                            );
                                         }
                                         ExtractStatus::Skipped => {
-                                            tag_pill(ui, "已取消", GEMINI_AMBER);
+                                            status_pill(
+                                                ui,
+                                                "已取消",
+                                                GEMINI_CHIP,
+                                                GEMINI_MUTED,
+                                                GEMINI_BORDER,
+                                            );
                                         }
                                         ExtractStatus::Failed(err) => {
-                                            tag_pill(ui, "失败", GEMINI_RED).on_hover_text(err);
+                                            status_pill(
+                                                ui,
+                                                "失败",
+                                                Color32::from_rgba_premultiplied(88, 28, 26, 115),
+                                                GEMINI_RED,
+                                                Color32::from_rgba_premultiplied(178, 76, 72, 145),
+                                            )
+                                            .on_hover_text(err);
                                         }
                                     },
                                 );
@@ -1576,6 +1613,24 @@ fn tag_pill(ui: &mut egui::Ui, text: &str, fg: Color32) -> egui::Response {
         .corner_radius(CornerRadius::same(99))
         .inner_margin(Margin::symmetric(8, 2))
         .show(ui, |ui| ui.label(RichText::new(text).size(11.0).color(fg)))
+        .response
+}
+
+fn status_pill(
+    ui: &mut egui::Ui,
+    text: &str,
+    bg: Color32,
+    fg: Color32,
+    border: Color32,
+) -> egui::Response {
+    egui::Frame::NONE
+        .fill(bg)
+        .stroke(Stroke::new(1.0_f32, border))
+        .corner_radius(CornerRadius::same(99))
+        .inner_margin(Margin::symmetric(10, 2))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).size(11.0).strong().color(fg))
+        })
         .response
 }
 
