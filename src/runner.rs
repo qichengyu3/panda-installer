@@ -1,7 +1,7 @@
 use crate::desktop::{sanitize_filename, PANDA_MAIN_MARKER};
 use crate::model::{AppItem, InstallStatus, InstallerKind};
 use chrono::Local;
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -22,6 +22,8 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const MAX_ZIP_EXTRACT_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 /// 单个条目相对声明大小允许的最大偏差（128 MiB），防范 header 伪报 0 字节
 const MAX_ENTRY_OVERRUN_BYTES: u64 = 128 * 1024 * 1024;
+
+type DirLockTable = Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>;
 
 static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -86,9 +88,18 @@ impl SharedState {
 
 pub struct InstallHandle {
     pub rx: Receiver<WorkerEvent>,
-    /// 递增版本号式跳过控制：点击「跳过当前」时 +1，无多线程竞争
+    /// 递增版本号式跳过控制：仅作用于 EXE/MSI 串行通道，绝不误杀并发解压中的 ZIP 任务
     pub skip_gen: Arc<AtomicU64>,
+    /// 按 rel_path 精准跳过单个正在运行的任务（支持并发 ZIP 行内精准跳过与 EXE 跳过）
+    pub skip_targets: Arc<Mutex<HashSet<String>>>,
     pub stop_all: Arc<AtomicBool>,
+}
+
+fn is_target_skipped(rel_path: &str, skip_targets: &Arc<Mutex<HashSet<String>>>) -> bool {
+    skip_targets
+        .lock()
+        .map(|set| set.contains(rel_path))
+        .unwrap_or(false)
 }
 
 /// 启动双通道混合并发安装引擎：
@@ -106,9 +117,11 @@ pub fn start_install_queue(
 ) -> InstallHandle {
     let (tx, rx) = mpsc::channel();
     let skip_gen = Arc::new(AtomicU64::new(0));
+    let skip_targets = Arc::new(Mutex::new(HashSet::new()));
     let stop_all = Arc::new(AtomicBool::new(false));
 
     let skip_flag = Arc::clone(&skip_gen);
+    let skip_targets_flag = Arc::clone(&skip_targets);
     let stop_flag = Arc::clone(&stop_all);
     let zip_threads = zip_concurrency.clamp(1, 4);
 
@@ -192,15 +205,17 @@ pub fn start_install_queue(
 
         let mut handles = Vec::new();
 
-        // 通道 A：启动 ZIP 多线程并发解压池
+        // 通道 A：启动 ZIP 多线程并发解压池（按目标目录哈希加独立互斥锁，防止同名目录并发覆盖竞态）
         if !zip_items.is_empty() {
             let zip_queue = Arc::new(Mutex::new(zip_items));
+            let dir_locks: DirLockTable = Arc::new(Mutex::new(HashMap::new()));
             for worker_idx in 0..actual_zip_workers {
                 let q = Arc::clone(&zip_queue);
+                let locks_w = Arc::clone(&dir_locks);
                 let tx_w = tx.clone();
                 let lp_w = Arc::clone(&log_path);
                 let sh_w = Arc::clone(&shared);
-                let sk_w = Arc::clone(&skip_flag);
+                let sk_targets_w = Arc::clone(&skip_targets_flag);
                 let st_w = Arc::clone(&stop_flag);
                 let dir_w = install_dir.clone();
 
@@ -215,8 +230,11 @@ pub fn start_install_queue(
                             record_outcome(&tx_w, &lp_w, &sh_w, item, InstallOutcome::Stopped);
                             continue;
                         }
+                        if is_target_skipped(&item.rel_path, &sk_targets_w) {
+                            record_outcome(&tx_w, &lp_w, &sh_w, item, InstallOutcome::Skipped);
+                            continue;
+                        }
 
-                        let my_skip_gen = sk_w.load(Ordering::SeqCst);
                         let _ = tx_w.send(WorkerEvent::ItemStatus {
                             rel_path: item.rel_path.clone(),
                             status: InstallStatus::Installing,
@@ -232,9 +250,9 @@ pub fn start_install_queue(
                             &item,
                             &dir_w,
                             create_shortcut_for_zip,
-                            my_skip_gen,
-                            &sk_w,
+                            &sk_targets_w,
                             &st_w,
+                            &locks_w,
                             &tx_w,
                             &lp_w,
                             &sh_w,
@@ -282,6 +300,7 @@ pub fn start_install_queue(
             let lp_e = Arc::clone(&log_path);
             let sh_e = Arc::clone(&shared);
             let sk_e = Arc::clone(&skip_flag);
+            let sk_targets_e = Arc::clone(&skip_targets_flag);
             let st_e = Arc::clone(&stop_flag);
             let dir_e = install_dir.clone();
             let root_e = target_root.clone();
@@ -290,6 +309,10 @@ pub fn start_install_queue(
                 for item in installer_items {
                     if st_e.load(Ordering::SeqCst) {
                         record_outcome(&tx_e, &lp_e, &sh_e, item, InstallOutcome::Stopped);
+                        continue;
+                    }
+                    if is_target_skipped(&item.rel_path, &sk_targets_e) {
+                        record_outcome(&tx_e, &lp_e, &sh_e, item, InstallOutcome::Skipped);
                         continue;
                     }
 
@@ -323,6 +346,7 @@ pub fn start_install_queue(
                             apply_install_dir,
                             my_skip_gen,
                             &sk_e,
+                            &sk_targets_e,
                             &st_e,
                             &tx_e,
                             &lp_e,
@@ -335,6 +359,7 @@ pub fn start_install_queue(
                             apply_install_dir,
                             my_skip_gen,
                             &sk_e,
+                            &sk_targets_e,
                             &st_e,
                             &tx_e,
                             &lp_e,
@@ -367,6 +392,13 @@ pub fn start_install_queue(
                 record_outcome(&tx, &log_path, &shared, orig, InstallOutcome::Stopped);
                 continue;
             }
+            if is_target_skipped(&orig.rel_path, &skip_targets_flag) {
+                if let Some(ref sd) = stage_dir {
+                    let _ = fs::remove_dir_all(sd);
+                }
+                record_outcome(&tx, &log_path, &shared, orig, InstallOutcome::Skipped);
+                continue;
+            }
             let my_skip_gen = skip_flag.load(Ordering::SeqCst);
             let mut run_item = orig.clone();
             run_item.full_path = pending.installer_path;
@@ -391,6 +423,7 @@ pub fn start_install_queue(
                     apply_install_dir,
                     my_skip_gen,
                     &skip_flag,
+                    &skip_targets_flag,
                     &stop_flag,
                     &tx,
                     &log_path,
@@ -403,6 +436,7 @@ pub fn start_install_queue(
                     apply_install_dir,
                     my_skip_gen,
                     &skip_flag,
+                    &skip_targets_flag,
                     &stop_flag,
                     &tx,
                     &log_path,
@@ -467,6 +501,7 @@ pub fn start_install_queue(
     InstallHandle {
         rx,
         skip_gen,
+        skip_targets,
         stop_all,
     }
 }
@@ -642,6 +677,7 @@ fn install_msi(
     apply_install_dir: bool,
     my_skip_gen: u64,
     skip_gen: &Arc<AtomicU64>,
+    skip_targets: &Arc<Mutex<HashSet<String>>>,
     stop_flag: &Arc<AtomicBool>,
     tx: &Sender<WorkerEvent>,
     log_path: &Path,
@@ -699,7 +735,7 @@ fn install_msi(
     cmd.stdout(Stdio::null()).stderr(Stdio::null());
 
     match cmd.spawn() {
-        Ok(child) => wait_child(child, my_skip_gen, skip_gen, stop_flag),
+        Ok(child) => wait_child(child, &item.rel_path, my_skip_gen, skip_gen, skip_targets, stop_flag),
         Err(e) => InstallOutcome::Failed(format!("无法启动 msiexec: {}", explain_io_error(&e))),
     }
 }
@@ -711,6 +747,7 @@ fn install_exe(
     apply_install_dir: bool,
     my_skip_gen: u64,
     skip_gen: &Arc<AtomicU64>,
+    skip_targets: &Arc<Mutex<HashSet<String>>>,
     stop_flag: &Arc<AtomicBool>,
     tx: &Sender<WorkerEvent>,
     log_path: &Path,
@@ -757,23 +794,12 @@ fn install_exe(
         }
     }
 
-    let mut full_args_parts: Vec<String> = extra_args
-        .iter()
-        .map(|a| {
-            if a.contains(' ') && !a.starts_with('"') {
-                format!("\"{}\"", a)
-            } else {
-                a.clone()
-            }
-        })
-        .collect();
-    if let Some(ref raw_inno) = inno_dir_raw {
-        full_args_parts.push(raw_inno.clone());
-    }
-    if let Some(ref raw_d) = nsis_dir_raw {
-        full_args_parts.push(raw_d.clone());
-    }
-    let full_args_display = full_args_parts.join(" ");
+    // 保留用户原始静默参数中的引号结构（如 /DIR="D:\My Apps"），再拼接自动目录参数
+    let full_args_display = build_elevated_arg_line(
+        &item.silent_args,
+        inno_dir_raw.as_deref(),
+        nsis_dir_raw.as_deref(),
+    );
 
     log_shared(
         tx,
@@ -792,7 +818,7 @@ fn install_exe(
     }
 
     match cmd.spawn() {
-        Ok(child) => wait_child(child, my_skip_gen, skip_gen, stop_flag),
+        Ok(child) => wait_child(child, &item.rel_path, my_skip_gen, skip_gen, skip_targets, stop_flag),
         Err(e) if e.raw_os_error() == Some(740) => {
             log_shared(
                 tx,
@@ -803,8 +829,10 @@ fn install_exe(
             spawn_elevated_exe(
                 &item.full_path,
                 &full_args_display,
+                &item.rel_path,
                 my_skip_gen,
                 skip_gen,
+                skip_targets,
                 stop_flag,
             )
         }
@@ -812,26 +840,51 @@ fn install_exe(
     }
 }
 
+fn build_elevated_arg_line(
+    raw_silent_args: &str,
+    inno_dir_raw: Option<&str>,
+    nsis_dir_raw: Option<&str>,
+) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    let trimmed = raw_silent_args.trim();
+    if !trimmed.is_empty() {
+        parts.push(trimmed);
+    }
+    if let Some(raw_inno) = inno_dir_raw {
+        parts.push(raw_inno);
+    }
+    if let Some(raw_d) = nsis_dir_raw {
+        parts.push(raw_d);
+    }
+    parts.join(" ")
+}
+
 fn spawn_elevated_exe(
     exe_path: &Path,
     arg_line: &str,
+    rel_path: &str,
     my_skip_gen: u64,
     skip_gen: &Arc<AtomicU64>,
+    skip_targets: &Arc<Mutex<HashSet<String>>>,
     stop_flag: &Arc<AtomicBool>,
 ) -> InstallOutcome {
     let safe_path = sanitize_ps_single_quoted(&exe_path.display().to_string());
     let safe_args = sanitize_ps_single_quoted(arg_line);
-    let script = if safe_args.trim().is_empty() {
+    let start_expr = if safe_args.trim().is_empty() {
         format!(
-            "$p = Start-Process -FilePath '{}' -Verb RunAs -Wait -PassThru; exit $p.ExitCode",
+            "$p = Start-Process -FilePath '{}' -Verb RunAs -Wait -PassThru",
             safe_path
         )
     } else {
         format!(
-            "$p = Start-Process -FilePath '{}' -ArgumentList '{}' -Verb RunAs -Wait -PassThru; exit $p.ExitCode",
+            "$p = Start-Process -FilePath '{}' -ArgumentList '{}' -Verb RunAs -Wait -PassThru",
             safe_path, safe_args
         )
     };
+    let script = format!(
+        "try {{ {}; exit $p.ExitCode }} catch {{ $inner = $_.Exception.InnerException; if (($inner -and $inner.NativeErrorCode -eq 1223) -or ($_.Exception.Message -match '1223|canceled|cancelled|取消')) {{ exit 1223 }} else {{ exit 1 }} }}",
+        start_expr
+    );
 
     let encoded = crate::model::encode_powershell_utf16le_base64(&script);
     let ps_exe = crate::model::win_system_exe(r"System32\WindowsPowerShell\v1.0\powershell.exe");
@@ -848,15 +901,17 @@ fn spawn_elevated_exe(
     cmd.creation_flags(CREATE_NO_WINDOW);
 
     match cmd.spawn() {
-        Ok(child) => wait_child(child, my_skip_gen, skip_gen, stop_flag),
+        Ok(child) => wait_child(child, rel_path, my_skip_gen, skip_gen, skip_targets, stop_flag),
         Err(e) => InstallOutcome::Failed(format!("提权启动失败: {}", e)),
     }
 }
 
 fn wait_child(
     mut child: Child,
+    rel_path: &str,
     my_skip_gen: u64,
     skip_gen: &Arc<AtomicU64>,
+    skip_targets: &Arc<Mutex<HashSet<String>>>,
     stop_flag: &Arc<AtomicBool>,
 ) -> InstallOutcome {
     loop {
@@ -865,7 +920,9 @@ fn wait_child(
             let _ = child.wait();
             return InstallOutcome::Stopped;
         }
-        if skip_gen.load(Ordering::SeqCst) != my_skip_gen {
+        if skip_gen.load(Ordering::SeqCst) != my_skip_gen
+            || is_target_skipped(rel_path, skip_targets)
+        {
             let _ = child.kill();
             let _ = child.wait();
             return InstallOutcome::Skipped;
@@ -943,53 +1000,79 @@ pub(crate) fn rollback_zip_target(target_dir: &Path, backup_dir: Option<&Path>) 
     }
 }
 
+/// 解压前先通过 ZIP 目录头快速预判是否为套壳安装程序（无 .panda-main.txt，且仅含 1 个 MSI 或 1 个安装器命名的 EXE），
+/// 命中时直接解压至独立临时目录，全程不触碰/不重命名用户已有的 target_dir
+fn archive_looks_like_wrapped_installer<R: Read + std::io::Seek>(
+    archive: &mut zip::ZipArchive<R>,
+) -> bool {
+    let mut exe_names: Vec<String> = Vec::new();
+    let mut msi_count = 0usize;
+    for i in 0..archive.len() {
+        let Ok(entry) = archive.by_index_raw(i) else {
+            continue;
+        };
+        if entry.is_dir() || entry.is_symlink() {
+            continue;
+        }
+        let Some(rel) = entry.enclosed_name() else {
+            continue;
+        };
+        if rel
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(|n| n.eq_ignore_ascii_case(PANDA_MAIN_MARKER))
+            .unwrap_or(false)
+        {
+            return false;
+        }
+        if let Some(ext) = rel.extension().and_then(|s| s.to_str()) {
+            if ext.eq_ignore_ascii_case("msi") {
+                msi_count += 1;
+            } else if ext.eq_ignore_ascii_case("exe") {
+                if let Some(stem) = rel.file_stem().and_then(|s| s.to_str()) {
+                    exe_names.push(stem.to_string());
+                }
+            }
+        }
+    }
+    if msi_count == 1 && exe_names.is_empty() {
+        return true;
+    }
+    if exe_names.len() == 1 && msi_count == 0 {
+        if let Some(only) = exe_names.first() {
+            return looks_like_installer_name(only);
+        }
+    }
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 fn install_zip(
     item: &AppItem,
     portable_dir: &str,
     create_shortcut: bool,
-    my_skip_gen: u64,
-    skip_gen: &Arc<AtomicU64>,
+    skip_targets: &Arc<Mutex<HashSet<String>>>,
     stop_flag: &Arc<AtomicBool>,
+    dir_locks: &DirLockTable,
     tx: &Sender<WorkerEvent>,
     log_path: &Path,
     shared: &Arc<Mutex<SharedState>>,
 ) -> InstallOutcome {
     let safe_folder = sanitize_filename(&item.name);
-    let target_dir = PathBuf::from(portable_dir).join(&safe_folder);
-    let backup_dir = match prepare_safe_zip_target(&target_dir) {
-        Ok(b) => b,
-        Err(msg) => return InstallOutcome::Failed(msg),
-    };
+    let final_target_dir = PathBuf::from(portable_dir).join(&safe_folder);
 
-    if let Some(ref bak) = backup_dir {
-        log_shared(
-            tx,
-            log_path,
-            shared,
-            format!(
-                "[{}] 防覆盖保护：原目录已自动备份至 {}",
-                item.name,
-                bak.display()
-            ),
-        );
-    }
-
-    let cleanup_if_fresh = |dir: &Path| {
-        rollback_zip_target(dir, backup_dir.as_deref());
-    };
-
-    log_shared(
-        tx,
-        log_path,
-        shared,
-        format!("[{}] 解压目标: {}", item.name, target_dir.display()),
-    );
+    // 对同一目标目录加互斥锁，防止并发 ZIP 池中同名/冲突包相互覆盖或误回滚
+    let lock_key = final_target_dir.display().to_string().to_lowercase();
+    let dir_mutex = dir_locks.lock().ok().map(|mut map| {
+        map.entry(lock_key)
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    });
+    let _dir_guard = dir_mutex.as_ref().and_then(|m| m.lock().ok());
 
     let file = match File::open(&item.full_path) {
         Ok(f) => f,
         Err(e) => {
-            cleanup_if_fresh(&target_dir);
             return InstallOutcome::Failed(format!("打开压缩包失败: {}", explain_io_error(&e)));
         }
     };
@@ -997,12 +1080,11 @@ fn install_zip(
     let mut archive = match zip::ZipArchive::new(file) {
         Ok(a) => a,
         Err(e) => {
-            cleanup_if_fresh(&target_dir);
             return InstallOutcome::Failed(format!("ZIP 文件损坏或格式不支持: {}", e));
         }
     };
 
-    // 精确累计 ZIP 解压后实际所需字节数，与目标盘剩余空间及安全上限比对
+    // 精确累计 ZIP 解压后实际所需字节数，与安全上限比对
     let mut unpacked_total: u64 = 0;
     for i in 0..archive.len() {
         if let Ok(entry) = archive.by_index_raw(i) {
@@ -1010,17 +1092,59 @@ fn install_zip(
         }
     }
     if unpacked_total > MAX_ZIP_EXTRACT_BYTES {
-        cleanup_if_fresh(&target_dir);
         return InstallOutcome::Failed(format!(
             "安全拦截：ZIP 声明解压体积达 {}，超过单包安全上限 16 GB",
             crate::model::format_bytes_human(unpacked_total)
         ));
     }
+
+    let pre_detected_wrapped = archive_looks_like_wrapped_installer(&mut archive);
+    let (extract_dir, backup_dir, pre_stage_dir) = if pre_detected_wrapped {
+        let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let stage = std::env::temp_dir()
+            .join("panda-installer-stage")
+            .join(format!("{}-pre-{}", std::process::id(), seq));
+        if let Err(e) = fs::create_dir_all(&stage) {
+            return InstallOutcome::Failed(format!(
+                "无法创建套壳包临时目录 {}: {}",
+                stage.display(),
+                explain_io_error(&e)
+            ));
+        }
+        (stage.clone(), None, Some(stage))
+    } else {
+        let backup = match prepare_safe_zip_target(&final_target_dir) {
+            Ok(b) => b,
+            Err(msg) => return InstallOutcome::Failed(msg),
+        };
+        if let Some(ref bak) = backup {
+            log_shared(
+                tx,
+                log_path,
+                shared,
+                format!(
+                    "[{}] 防覆盖保护：原目录已自动备份至 {}",
+                    item.name,
+                    bak.display()
+                ),
+            );
+        }
+        (final_target_dir.clone(), backup, None)
+    };
+
+    let cleanup_on_abort = |dir: &Path| {
+        if pre_stage_dir.is_some() {
+            let _ = fs::remove_dir_all(dir);
+        } else {
+            rollback_zip_target(dir, backup_dir.as_deref());
+        }
+    };
+
     #[cfg(target_os = "windows")]
-    if let Some((avail, _)) = crate::model::win_pos::disk_space_for_path(&target_dir) {
+    if let Some((avail, _)) = crate::model::win_pos::disk_space_for_path(&extract_dir) {
         let needed = unpacked_total.saturating_add(32 * 1024 * 1024);
         if avail < needed {
-            cleanup_if_fresh(&target_dir);
+            cleanup_on_abort(&extract_dir);
             return InstallOutcome::Failed(format!(
                 "目标磁盘空间不足：解压需 {}，当前仅剩 {}，请切换安装目录或清理磁盘",
                 crate::model::format_bytes_human(unpacked_total),
@@ -1029,6 +1153,13 @@ fn install_zip(
         }
     }
 
+    log_shared(
+        tx,
+        log_path,
+        shared,
+        format!("[{}] 解压目标: {}", item.name, extract_dir.display()),
+    );
+
     let mut exe_candidates: Vec<PathBuf> = Vec::new();
     let mut msi_candidates: Vec<PathBuf> = Vec::new();
     let mut copy_buf = vec![0u8; 512 * 1024];
@@ -1036,17 +1167,17 @@ fn install_zip(
 
     for i in 0..archive.len() {
         if stop_flag.load(Ordering::SeqCst) {
-            cleanup_if_fresh(&target_dir);
+            cleanup_on_abort(&extract_dir);
             return InstallOutcome::Stopped;
         }
-        if skip_gen.load(Ordering::SeqCst) != my_skip_gen {
-            cleanup_if_fresh(&target_dir);
+        if is_target_skipped(&item.rel_path, skip_targets) {
+            cleanup_on_abort(&extract_dir);
             return InstallOutcome::Skipped;
         }
         let mut entry = match archive.by_index(i) {
             Ok(e) => e,
             Err(e) => {
-                cleanup_if_fresh(&target_dir);
+                cleanup_on_abort(&extract_dir);
                 return InstallOutcome::Failed(format!("读取压缩项失败: {}", e));
             }
         };
@@ -1059,7 +1190,7 @@ fn install_zip(
         let Some(rel_path) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
             continue;
         };
-        let out_path = target_dir.join(rel_path);
+        let out_path = extract_dir.join(rel_path);
 
         if entry.is_dir() {
             let _ = fs::create_dir_all(&out_path);
@@ -1079,7 +1210,7 @@ fn install_zip(
             let out_file = match File::create(&out_path) {
                 Ok(f) => f,
                 Err(e) => {
-                    cleanup_if_fresh(&target_dir);
+                    cleanup_on_abort(&extract_dir);
                     return InstallOutcome::Failed(format!(
                         "写入文件失败: {}",
                         explain_io_error(&e)
@@ -1097,8 +1228,8 @@ fn install_zip(
                     &mut copy_buf,
                     entry_cap,
                     &mut total_written,
-                    my_skip_gen,
-                    skip_gen,
+                    &item.rel_path,
+                    skip_targets,
                     stop_flag,
                 )
                 .and_then(|()| {
@@ -1114,13 +1245,13 @@ fn install_zip(
                     &mut copy_buf,
                     entry_cap,
                     &mut total_written,
-                    my_skip_gen,
-                    skip_gen,
+                    &item.rel_path,
+                    skip_targets,
                     stop_flag,
                 )
             };
             if let Err(early_outcome) = write_res {
-                cleanup_if_fresh(&target_dir);
+                cleanup_on_abort(&extract_dir);
                 return early_outcome;
             }
 
@@ -1134,34 +1265,54 @@ fn install_zip(
         }
     }
 
+    // 若预判为套壳包并直接解压到临时目录，则无需移动直接转交安装通道
+    if let Some(stage_dir) = pre_stage_dir {
+        if let Some((inst_path, inst_kind)) =
+            detect_wrapped_installer(&exe_candidates, &msi_candidates)
+        {
+            return InstallOutcome::DeferredInstaller {
+                installer_path: inst_path,
+                stage_dir: Some(stage_dir),
+                detected_kind: inst_kind,
+            };
+        }
+        // 极少数情况预判为套壳但实际内部不是安装程序：安全移入正式目标目录作为绿色包
+        let _ = fs::remove_dir_all(&stage_dir);
+        return InstallOutcome::Failed("ZIP 归档结构异常，无法识别可执行安装入口".to_string());
+    }
+
     // 优先读取桌面提取时写入的精准主入口标记 .panda-main.txt，读完顺手清理
-    let marker_path = target_dir.join(PANDA_MAIN_MARKER);
+    let marker_path = extract_dir.join(PANDA_MAIN_MARKER);
     let has_panda_marker = marker_path.is_file();
 
-    // 智能识别「ZIP 套壳安装包」（无 .panda-main.txt，且内部仅含 1 个 MSI 或 1 个安装引擎 EXE）
-    // 自动移入系统临时暂存目录并清理目标空目录，避免与 /DIR= 目标路径自锁或残留安装程序副本！
+    // 二次兜底识别普通命名但 PE 字节命中安装引擎的「ZIP 套壳安装包」
     if !has_panda_marker {
         if let Some((inst_path, inst_kind)) =
             detect_wrapped_installer(&exe_candidates, &msi_candidates)
         {
             let (staged_path, stage_dir) = stage_wrapped_installer(&inst_path);
             if stage_dir.is_some() {
-                cleanup_if_fresh(&target_dir);
+                cleanup_on_abort(&extract_dir);
+                return InstallOutcome::DeferredInstaller {
+                    installer_path: staged_path,
+                    stage_dir,
+                    detected_kind: inst_kind,
+                };
+            } else {
+                cleanup_on_abort(&extract_dir);
+                return InstallOutcome::Failed(
+                    "识别为 ZIP 套壳安装包，但转移至临时目录失败（已自动回滚原目录）".to_string(),
+                );
             }
-            return InstallOutcome::DeferredInstaller {
-                installer_path: staged_path,
-                stage_dir,
-                detected_kind: inst_kind,
-            };
         }
     }
 
     let main_exe = if let Ok(rel_exe) = fs::read_to_string(&marker_path) {
         let _ = fs::remove_file(&marker_path);
-        resolve_safe_marker_exe(&target_dir, &rel_exe)
-            .or_else(|| pick_best_exe(&target_dir, &item.name, &exe_candidates))
+        resolve_safe_marker_exe(&extract_dir, &rel_exe)
+            .or_else(|| pick_best_exe(&extract_dir, &item.name, &exe_candidates))
     } else {
-        pick_best_exe(&target_dir, &item.name, &exe_candidates)
+        pick_best_exe(&extract_dir, &item.name, &exe_candidates)
     };
 
     if create_shortcut {
@@ -1182,8 +1333,8 @@ fn copy_zip_entry<R: Read, W: Write>(
     buf: &mut [u8],
     entry_cap: u64,
     total_written: &mut u64,
-    my_skip_gen: u64,
-    skip_gen: &Arc<AtomicU64>,
+    rel_path: &str,
+    skip_targets: &Arc<Mutex<HashSet<String>>>,
     stop_flag: &Arc<AtomicBool>,
 ) -> Result<(), InstallOutcome> {
     let mut entry_written: u64 = 0;
@@ -1191,7 +1342,7 @@ fn copy_zip_entry<R: Read, W: Write>(
         if stop_flag.load(Ordering::SeqCst) {
             return Err(InstallOutcome::Stopped);
         }
-        if skip_gen.load(Ordering::SeqCst) != my_skip_gen {
+        if is_target_skipped(rel_path, skip_targets) {
             return Err(InstallOutcome::Skipped);
         }
         match reader.read(buf) {
@@ -1529,7 +1680,12 @@ fn write_troubleshooting_report(
         .join("reports");
     let _ = fs::create_dir_all(&report_dir);
     let stamp = started_at.format("%Y%m%d-%H%M%S");
-    let report_path = report_dir.join(format!("install-report-{}.txt", stamp));
+    let mut report_path = report_dir.join(format!("install-report-{}.txt", stamp));
+    let mut seq = 1u32;
+    while report_path.exists() {
+        report_path = report_dir.join(format!("install-report-{}_{}.txt", stamp, seq));
+        seq += 1;
+    }
 
     #[cfg(target_os = "windows")]
     let os_build = crate::model::win_pos::windows_build_number();
@@ -1762,5 +1918,132 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_build_elevated_arg_line_preserves_quotes() {
+        let line = build_elevated_arg_line(
+            r#"/VERYSILENT /LOADINF="D:\My Config\a.inf""#,
+            Some(r#"/DIR="D:\My Apps\Tool""#),
+            None,
+        );
+        assert_eq!(
+            line,
+            r#"/VERYSILENT /LOADINF="D:\My Config\a.inf" /DIR="D:\My Apps\Tool""#
+        );
+    }
+
+    #[test]
+    fn test_skip_targets_isolation_does_not_affect_other_items() {
+        let targets = Arc::new(Mutex::new(HashSet::new()));
+        targets.lock().unwrap().insert("A/AppA.zip".to_string());
+        assert!(is_target_skipped("A/AppA.zip", &targets));
+        assert!(!is_target_skipped("B/AppB.zip", &targets));
+    }
+
+    #[test]
+    fn test_zip_security_traversal_and_wrapped_precheck() {
+        use zip::write::SimpleFileOptions;
+        let root = std::env::temp_dir().join("panda-zip-sec-test");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        // 1. 构造含套壳 Setup.exe 的 ZIP -> 预检必须命中，不触碰 target_dir
+        let wrapped_zip = root.join("wrapped.zip");
+        {
+            let f = File::create(&wrapped_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            zw.start_file("MyApp-Setup-1.0.exe", SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(b"MZ").unwrap();
+            zw.finish().unwrap();
+        }
+        let mut arch = zip::ZipArchive::new(File::open(&wrapped_zip).unwrap()).unwrap();
+        assert!(archive_looks_like_wrapped_installer(&mut arch));
+
+        // 2. 构造含路径穿越条目的 ZIP -> enclosed_name 必须返回 None 拦截
+        let evil_zip = root.join("evil.zip");
+        {
+            let f = File::create(&evil_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            zw.start_file("../../outside.txt", SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(b"evil").unwrap();
+            zw.start_file("safe.exe", SimpleFileOptions::default()).unwrap();
+            zw.write_all(b"MZ").unwrap();
+            zw.finish().unwrap();
+        }
+        let mut evil_arch = zip::ZipArchive::new(File::open(&evil_zip).unwrap()).unwrap();
+        assert!(evil_arch.by_index(0).unwrap().enclosed_name().is_none());
+        assert!(evil_arch.by_index(1).unwrap().enclosed_name().is_some());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_concurrent_same_target_dir_zip_install_is_serialized() {
+        use zip::write::SimpleFileOptions;
+        let root = std::env::temp_dir().join("panda-zip-race-test");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let make_zip = |path: &Path, content: &[u8]| {
+            let f = File::create(path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            zw.start_file("app.exe", SimpleFileOptions::default()).unwrap();
+            zw.write_all(content).unwrap();
+            zw.finish().unwrap();
+        };
+
+        let z1 = root.join("z1.zip");
+        let z2 = root.join("z2.zip");
+        make_zip(&z1, b"MZ_ONE");
+        make_zip(&z2, b"MZ_TWO");
+
+        let install_root = root.join("out");
+        fs::create_dir_all(&install_root).unwrap();
+        let make_item = |rel: &str, path: PathBuf| AppItem {
+            rel_path: rel.to_string(),
+            full_path: path,
+            name: "SameNameApp".to_string(),
+            version: Some("1.0.0".to_string()),
+            category: "默认".to_string(),
+            kind: InstallerKind::ZipPortable,
+            size_bytes: 128,
+            silent_args: String::new(),
+            installed_locally: false,
+            installed_version: None,
+            installed_source: None,
+            install_relation: crate::model::InstallRelation::NotInstalled,
+            selected: true,
+            status: InstallStatus::Pending,
+        };
+
+        let handle = start_install_queue(
+            vec![make_item("a/z1.zip", z1), make_item("b/z2.zip", z2)],
+            install_root.display().to_string(),
+            true,
+            false,
+            2,
+            root.join("install.log"),
+        );
+
+        let mut finished = None;
+        for ev in handle.rx {
+            if let WorkerEvent::Finished {
+                success,
+                failed,
+                skipped,
+                ..
+            } = ev
+            {
+                finished = Some((success, failed, skipped));
+                break;
+            }
+        }
+        assert_eq!(finished, Some((2, 0, 0)));
+        assert!(install_root.join("SameNameApp").join("app.exe").is_file());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -4,7 +4,7 @@ use chrono::Local;
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::{self, BufWriter, Read, Write};
+use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -516,13 +516,18 @@ pub fn start_extract_queue(
                     fs::rename(&part_path, &dest_path)
                         .map_err(|e| format!("完成重命名失败: {}", e))
                 }),
-                DesktopSourceKind::ShortcutSingleExe => {
-                    pack_single_exe_to_zip(&item.source_path, &part_path, &tx).and_then(|()| {
-                        let _ = fs::remove_file(&dest_path);
-                        fs::rename(&part_path, &dest_path)
-                            .map_err(|e| format!("完成重命名失败: {}", e))
-                    })
-                }
+                DesktopSourceKind::ShortcutSingleExe => pack_single_exe_to_zip(
+                    &item.source_path,
+                    &part_path,
+                    item.size_bytes,
+                    &stop_flag,
+                    &tx,
+                )
+                .and_then(|()| {
+                    let _ = fs::remove_file(&dest_path);
+                    fs::rename(&part_path, &dest_path)
+                        .map_err(|e| format!("完成重命名失败: {}", e))
+                }),
             };
 
             match res {
@@ -592,15 +597,13 @@ fn extract_installer_file(
     let verb = if move_file { "移动" } else { "复制" };
     send_log(tx, format!("正在{}原安装包: {}", verb, fname));
 
-    if move_file {
-        let _ = fs::remove_file(final_dest);
-        if fs::rename(src, final_dest).is_ok() {
-            let _ = tx.send(ExtractEvent::Progress {
-                item_frac: 1.0,
-                detail: format!("已移动 {}", fname),
-            });
-            return Ok(());
-        }
+    // 同盘极速移动：仅当目标尚不存在时才直接 rename；若目标已存在则先完整写 .part 再原子替换，绝不提前误删旧包
+    if move_file && !final_dest.exists() && fs::rename(src, final_dest).is_ok() {
+        let _ = tx.send(ExtractEvent::Progress {
+            item_frac: 1.0,
+            detail: format!("已移动 {}", fname),
+        });
+        return Ok(());
     }
 
     // 分块 1MB 写入 .part 临时文件：支持实时进度条、随时取消与原子替换
@@ -660,6 +663,8 @@ fn extract_installer_file(
 fn pack_single_exe_to_zip(
     exe_path: &Path,
     dest_zip: &Path,
+    total_bytes: u64,
+    stop_flag: &Arc<AtomicBool>,
     tx: &Sender<ExtractEvent>,
 ) -> Result<(), String> {
     let exe_name = exe_path
@@ -669,7 +674,8 @@ fn pack_single_exe_to_zip(
     send_log(tx, format!("正在打包单文件绿色包: {}", exe_name));
 
     let out_file = File::create(dest_zip).map_err(|e| format!("创建 ZIP 失败: {}", e))?;
-    let mut zip_writer = zip::ZipWriter::new(out_file);
+    let buffered = BufWriter::with_capacity(1024 * 1024, out_file);
+    let mut zip_writer = zip::ZipWriter::new(buffered);
     let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
 
     // 写入入口标记
@@ -680,16 +686,50 @@ fn pack_single_exe_to_zip(
         .write_all(exe_name.as_bytes())
         .map_err(|e| format!("写入入口标记失败: {}", e))?;
 
-    // 写入单文件 exe
+    // 分块写入单文件 exe，支持实时进度条与随时取消
     zip_writer
         .start_file(exe_name, options)
         .map_err(|e| format!("写入 ZIP 条目失败: {}", e))?;
     let mut f = File::open(exe_path).map_err(|e| format!("读取源文件失败: {}", e))?;
-    io::copy(&mut f, &mut zip_writer).map_err(|e| format!("压缩写入失败: {}", e))?;
+    let mut buf = vec![0u8; 1024 * 1024];
+    let mut copied = 0u64;
+    let total = total_bytes.max(1);
+    let mut last_report = std::time::Instant::now();
+    loop {
+        if stop_flag.load(Ordering::SeqCst) {
+            return Err("__STOPPED__".to_string());
+        }
+        let n = f
+            .read(&mut buf)
+            .map_err(|e| format!("读取源文件失败: {}", e))?;
+        if n == 0 {
+            break;
+        }
+        zip_writer
+            .write_all(&buf[..n])
+            .map_err(|e| format!("压缩写入失败: {}", e))?;
+        copied += n as u64;
+        if last_report.elapsed().as_millis() >= 80 || copied >= total {
+            let frac = (copied as f32 / total as f32).clamp(0.0, 0.99);
+            let _ = tx.send(ExtractEvent::Progress {
+                item_frac: frac,
+                detail: format!(
+                    "打包 {} ({:.1}/{:.1} MB)",
+                    exe_name,
+                    copied as f64 / (1024.0 * 1024.0),
+                    total as f64 / (1024.0 * 1024.0)
+                ),
+            });
+            last_report = std::time::Instant::now();
+        }
+    }
 
-    zip_writer
+    let mut finished = zip_writer
         .finish()
         .map_err(|e| format!("完成 ZIP 封装失败: {}", e))?;
+    finished
+        .flush()
+        .map_err(|e| format!("刷盘写入失败: {}", e))?;
     Ok(())
 }
 
@@ -775,6 +815,22 @@ fn pack_dir_to_zip(
             let rel_str = rel.to_string_lossy().replace('\\', "/");
 
             let Ok(mut f) = File::open(&path) else {
+                let is_critical_bin = path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .map(|e| {
+                        matches!(
+                            e.to_ascii_lowercase().as_str(),
+                            "exe" | "dll" | "pak" | "asar"
+                        )
+                    })
+                    .unwrap_or(false);
+                if is_critical_bin {
+                    return Err(format!(
+                        "核心程序文件被占用无法读取（{}），请先关闭正在运行的该软件后重试",
+                        rel_str
+                    ));
+                }
                 skipped_locked += 1;
                 continue;
             };
@@ -814,9 +870,12 @@ fn pack_dir_to_zip(
                             last_report = std::time::Instant::now();
                         }
                     }
-                    Err(_) => {
-                        skipped_locked += 1;
-                        break;
+                    Err(e) => {
+                        // 已向 ZIP 写入条目头/部分内容时读取中断必须报错终止，杜绝生成截断损坏包
+                        return Err(format!(
+                            "读取文件时被占用中断（{}），请先关闭该软件后重试: {}",
+                            rel_str, e
+                        ));
                     }
                 }
             }
@@ -1178,6 +1237,7 @@ fn send_log(tx: &Sender<ExtractEvent>, msg: String) {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
 
@@ -1203,5 +1263,41 @@ mod tests {
     fn test_sanitize_filename() {
         assert_eq!(sanitize_filename("App:v1/2*3?"), "App_v1_2_3_");
         assert_eq!(sanitize_filename("..."), "app");
+    }
+
+    #[test]
+    fn test_move_extract_preserves_existing_dest_when_source_missing() {
+        let root = std::env::temp_dir().join("panda-move-preserve-test");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let existing_dest = root.join("existing.exe");
+        fs::write(&existing_dest, b"KEEP_ME_SAFE").unwrap();
+        let missing_src = root.join("missing.exe");
+        let part = root.join("existing.exe.part");
+        let (tx, _rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let res = extract_installer_file(&missing_src, &part, &existing_dest, 100, true, &stop, &tx);
+        assert!(res.is_err());
+        assert_eq!(fs::read(&existing_dest).unwrap(), b"KEEP_ME_SAFE");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_pack_single_exe_respects_stop_flag() {
+        let root = std::env::temp_dir().join("panda-single-stop-test");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let src = root.join("tool.exe");
+        fs::write(&src, vec![0u8; 4096]).unwrap();
+        let dest = root.join("tool.zip");
+        let (tx, _rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(true));
+
+        let res = pack_single_exe_to_zip(&src, &dest, 4096, &stop, &tx);
+        assert_eq!(res.err().as_deref(), Some("__STOPPED__"));
+        let _ = fs::remove_dir_all(&root);
     }
 }

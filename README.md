@@ -2,7 +2,7 @@
 
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](./LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Windows_10_%7C_11-0078D6.svg)](https://github.com/qichengyu3/panda-installer/releases)
-[![Release](https://img.shields.io/badge/Release-v0.7.8-60A5FA.svg)](https://github.com/qichengyu3/panda-installer/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v0.8.0-60A5FA.svg)](https://github.com/qichengyu3/panda-installer/releases/latest)
 [![Rust](https://img.shields.io/badge/Built_with-Rust_%2B_egui_%2B_wgpu-orange.svg)](https://www.rust-lang.org/)
 
 > **重装电脑不再一个个点安装！** 原生 Rust 编写的 Windows 10 / 11 纯离线一键软件安装器 —— 单文件零依赖、不依赖 WebView2、不依赖 VC++ 运行库、没装显卡驱动的新装系统也能秒开。
@@ -12,12 +12,12 @@
 ## 📦 最新版本说明与安装包下载
 
 ### 🔽 直接下载
-👉 **[前往 Releases 下载最新版：熊猫装机盒-v0.7.8.exe](https://github.com/qichengyu3/panda-installer/releases/latest)**
+👉 **[前往 Releases 下载最新版：熊猫装机盒-v0.8.0.exe](https://github.com/qichengyu3/panda-installer/releases/latest)**
 
 - **单文件便携运行**（仅 ~12.6 MB，静态链接 `+crt-static`，开箱即用无需安装运行库）
 - **适用系统**：Windows 10（1809–22H2）& Windows 11（全版本，含未装独显/核显驱动的全新系统）
 
-### 📝 v0.7.8 版本更新说明
+### 📝 v0.8.0 版本更新说明
 - **☀️ 极简纯白浅蓝·浅红双色设计**：
   - 全窗纯白通透留白 + 顶部一体化导航与 `全部 / 可安装 / 已安装` 筛选条 + 右上角浅红独立「本地软件提取」大弹窗 + 底部播放器风格悬浮操作条；
   - 新增「重新扫描」分阶段进度加载弹窗与扫描结果汇总卡片（展示共发现/可安装/已安装数量、变化明细与耗时）；
@@ -36,7 +36,7 @@
   - 顶部实时显示目标盘剩余空间并在空间不足时标红预警；真实探测盘符写权限，自动跳过只读盘/不存在的 D 盘；
   - 失败项直接在卡片和完成弹窗中展示中文原因，并在 `reports\install-report-YYYYMMDD-HHMMSS.txt` 生成独立排查报告（支持一键打开）。
 - **🛡️ 企业级安全加固**：
-  - 修复 `.panda-main.txt` 路径穿越校验、ZIP 软链与 ZIP 炸弹防护、PowerShell UTF-16LE `-EncodedCommand` 防注入、系统工具绝对路径防 PATH 劫持，通过 `cargo clippy -D warnings`（禁止 `unwrap`/`expect`/`panic`）0 警告与 11 项单元测试。
+  - 修复 `.panda-main.txt` 路径穿越校验、ZIP 软链与 ZIP 炸弹防护、PowerShell UTF-16LE `-EncodedCommand` 防注入、系统工具绝对路径防 PATH 劫持、并发 ZIP 目录互斥锁、按项精准跳过与全屏模态隔离，通过 `cargo clippy -D warnings`（禁止 `unwrap`/`expect`/`panic`）0 警告与 22 项单元测试。
 
 ---
 
@@ -63,7 +63,7 @@
 
 ```text
 任意目录/
-├── 熊猫装机盒-v0.7.8.exe     # 本软件单文件主程序
+├── 熊猫装机盒-v0.8.0.exe     # 本软件单文件主程序
 ├── packages/                 # 放入你的 .exe / .msi / .zip 安装包（可建子文件夹分类）
 └── apps.toml                 # 可选：更改设置或退出时自动保存，记住自定义静默参数与并发数
 ```

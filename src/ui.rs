@@ -102,6 +102,8 @@ struct ConflictEntry {
 struct ConflictGuardModal {
     conflicts: Vec<ConflictEntry>,
     safe_uninstalled_count: usize,
+    /// 打开弹窗瞬间快照的待装清单，杜绝穿透修改或并发刷新导致确认项与实装项错位
+    snapshot_items: Vec<AppItem>,
 }
 
 #[derive(Debug, Clone)]
@@ -206,6 +208,7 @@ impl InstallerApp {
         cc: &eframe::CreationContext<'_>,
         window_title: String,
         window_state_path: PathBuf,
+        initial_logical_size: [f32; 2],
         initial_zoom: f32,
         pending_restore_pos: Option<(i32, i32)>,
     ) -> Self {
@@ -275,8 +278,8 @@ impl InstallerApp {
             titlebar_applied: false,
             pending_restore_pos,
             last_phys_pos: None,
-            last_logical_size: None,
-            preferred_logical_size: [1100.0, 730.0],
+            last_logical_size: Some(initial_logical_size),
+            preferred_logical_size: initial_logical_size,
             last_native_ppp: None,
             dpi_changed_at: None,
             pending_dpi_refit: false,
@@ -407,12 +410,23 @@ impl InstallerApp {
         });
     }
 
-    /// 静默自动持久化配置（无需手动点保存；若仍在初始扫描中或列表为空则跳过以免覆盖旧配置）
+    /// 静默自动持久化配置（无需手动点保存；若仍在初始扫描中则跳过，若列表为空则保留原 apps 清单仅更新全局目录/开关）
     fn auto_save_config(&self) {
-        if self.pkg_scan_rx.is_some() || self.items.is_empty() {
+        if self.pkg_scan_rx.is_some() {
             return;
         }
         let cfg_path = config_path_for_packages_dir(&self.packages_dir);
+        if self.items.is_empty() {
+            let mut saved = load_saved_config(&cfg_path);
+            saved.install_dir = self.install_dir.clone();
+            saved.apply_install_dir = self.apply_install_dir;
+            saved.create_desktop_shortcut_for_zip = self.create_shortcut_for_zip;
+            saved.zip_concurrency = self.zip_concurrency.clamp(1, 4);
+            if let Ok(text) = toml::to_string_pretty(&saved) {
+                let _ = crate::model::atomic_write_text(&cfg_path, &text);
+            }
+            return;
+        }
         let _ = save_config(
             &cfg_path,
             &self.install_dir,
@@ -421,6 +435,55 @@ impl InstallerApp {
             self.zip_concurrency,
             &self.items,
         );
+    }
+
+    fn item_matches_current_filter(&self, item: &AppItem) -> bool {
+        match self.selected_category.as_str() {
+            "全部" => {}
+            "可安装" if item.installed_locally => return false,
+            "已安装" if !item.installed_locally => return false,
+            "可安装" | "已安装" => {}
+            other if item.category != other => return false,
+            _ => {}
+        }
+        let query_lower = self.search_query.trim().to_lowercase();
+        if !query_lower.is_empty()
+            && !item.name.to_lowercase().contains(&query_lower)
+            && !item.rel_path.to_lowercase().contains(&query_lower)
+        {
+            return false;
+        }
+        true
+    }
+
+    fn desktop_item_matches_current_filter(&self, item: &DesktopCandidate) -> bool {
+        match self.desktop_filter {
+            DesktopFilter::All => {}
+            DesktopFilter::ExtractableOnly
+                if matches!(
+                    item.status,
+                    ExtractStatus::AlreadyExists | ExtractStatus::Done
+                ) =>
+            {
+                return false;
+            }
+            DesktopFilter::InstallersOnly if !item.kind.is_direct_installer() => return false,
+            DesktopFilter::ShortcutsOnly if item.kind.is_direct_installer() => return false,
+            _ => {}
+        }
+        let query_lower = self.desktop_search.trim().to_lowercase();
+        if !query_lower.is_empty()
+            && !item.name.to_lowercase().contains(&query_lower)
+            && !item
+                .source_path
+                .display()
+                .to_string()
+                .to_lowercase()
+                .contains(&query_lower)
+        {
+            return false;
+        }
+        true
     }
 
     fn pick_install_dir(&mut self) {
@@ -476,6 +539,7 @@ impl InstallerApp {
             self.conflict_guard_modal = Some(ConflictGuardModal {
                 conflicts,
                 safe_uninstalled_count,
+                snapshot_items: selected_items,
             });
             return;
         }
@@ -731,6 +795,16 @@ impl InstallerApp {
                         if let Some(item) = self.items.iter_mut().find(|i| i.rel_path == rel_path) {
                             if matches!(status, InstallStatus::Success) {
                                 item.installed_locally = true;
+                                item.installed_version = item.version.clone();
+                                item.installed_source = Some(format!(
+                                    "本次已安装至 {}",
+                                    self.install_dir
+                                ));
+                                item.install_relation = crate::model::compute_install_relation(
+                                    true,
+                                    item.version.as_deref(),
+                                    item.installed_version.as_deref(),
+                                );
                             }
                             item.status = status;
                         }
@@ -891,14 +965,20 @@ impl eframe::App for InstallerApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // 点击右上角 X 时 0ms 立即隐藏窗口再静默释放 GPU/保存配置，彻底消除 DX12 退出卡顿感
+        // 点击右上角 X 时：若正有安装/提取任务运行，阻止强制退出避免孤儿进程与残留文件；空闲态则 0ms 隐藏并保存
         if ctx.input(|i| i.viewport().close_requested()) {
-            self.persist_state_on_exit();
-            #[cfg(target_os = "windows")]
-            if let Some(hwnd) = self.cached_hwnd {
-                crate::model::win_pos::hide_window(hwnd);
+            if self.is_busy() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.toast_msg =
+                    Some("正在执行安装或提取，请先点击「停止」后再关闭窗口".to_string());
+            } else {
+                self.persist_state_on_exit();
+                #[cfg(target_os = "windows")]
+                if let Some(hwnd) = self.cached_hwnd {
+                    crate::model::win_pos::hide_window(hwnd);
+                }
+                return;
             }
-            return;
         }
         if (ctx.zoom_factor() - self.ui_zoom).abs() > 0.005 {
             ctx.set_zoom_factor(self.ui_zoom);
@@ -1239,19 +1319,41 @@ impl InstallerApp {
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_enabled_ui(!is_busy, |ui| {
-                    if subtle_text_btn(ui, "全不选").clicked() {
+                    let visible_keys: HashSet<String> = self
+                        .items
+                        .iter()
+                        .filter(|i| self.item_matches_current_filter(i))
+                        .map(|i| i.rel_path.clone())
+                        .collect();
+
+                    if subtle_text_btn(ui, "全不选")
+                        .on_hover_text("取消当前筛选列表中的所有勾选")
+                        .clicked()
+                    {
                         for i in &mut self.items {
-                            i.selected = false;
+                            if visible_keys.contains(&i.rel_path) {
+                                i.selected = false;
+                            }
                         }
                     }
-                    if subtle_text_btn(ui, "仅选可装").clicked() {
+                    if subtle_text_btn(ui, "仅选可装")
+                        .on_hover_text("仅勾选当前筛选列表中尚未安装的软件")
+                        .clicked()
+                    {
                         for i in &mut self.items {
-                            i.selected = !i.installed_locally;
+                            if visible_keys.contains(&i.rel_path) {
+                                i.selected = !i.installed_locally;
+                            }
                         }
                     }
-                    if subtle_text_btn(ui, "全选").clicked() {
+                    if subtle_text_btn(ui, "全选")
+                        .on_hover_text("全选当前筛选列表中的所有软件")
+                        .clicked()
+                    {
                         for i in &mut self.items {
-                            i.selected = true;
+                            if visible_keys.contains(&i.rel_path) {
+                                i.selected = true;
+                            }
                         }
                     }
                     let missing_ver_cnt = self
@@ -1264,12 +1366,21 @@ impl InstallerApp {
                         if top_soft_action(ui, &format!("补全版本号 ({})", missing_ver_cnt))
                             .clicked()
                         {
-                            let (renamed, rename_logs) =
+                            let (renamed, renamed_pairs, rename_logs) =
                                 rename_packages_with_versions(&self.items);
                             for l in rename_logs {
                                 self.push_log(l);
                             }
                             if renamed > 0 {
+                                // 先原地同步 rel_path 并写入 apps.toml，保证手写静默参数与勾选状态不因重命名丢失
+                                let rename_map: HashMap<String, String> =
+                                    renamed_pairs.into_iter().collect();
+                                for it in &mut self.items {
+                                    if let Some(new_rel) = rename_map.get(&it.rel_path) {
+                                        it.rel_path = new_rel.clone();
+                                    }
+                                }
+                                self.auto_save_config();
                                 self.trigger_packages_scan(false);
                                 self.toast_msg =
                                     Some(format!("已补全 {} 个文件名版本号", renamed));
@@ -1553,6 +1664,34 @@ impl InstallerApp {
                                                 );
                                             }
                                             InstallStatus::Installing => {
+                                                if let Some(ref handle) = self.worker {
+                                                    let skip_btn = egui::Button::new(
+                                                        RichText::new("跳过")
+                                                            .size(11.0)
+                                                            .color(UI_WHITE),
+                                                    )
+                                                    .fill(Color32::from_rgba_unmultiplied(
+                                                        255, 255, 255, 36,
+                                                    ))
+                                                    .stroke(Stroke::new(
+                                                        1.0_f32,
+                                                        Color32::from_rgba_unmultiplied(
+                                                            255, 255, 255, 110,
+                                                        ),
+                                                    ))
+                                                    .corner_radius(CornerRadius::same(99));
+                                                    if ui
+                                                        .add(skip_btn)
+                                                        .on_hover_text("仅跳过此项，不影响其它并发解压任务")
+                                                        .clicked()
+                                                    {
+                                                        if let Ok(mut set) =
+                                                            handle.skip_targets.lock()
+                                                        {
+                                                            set.insert(item.rel_path.clone());
+                                                        }
+                                                    }
+                                                }
                                                 soft_badge(
                                                     ui,
                                                     "安装中",
@@ -1939,13 +2078,14 @@ impl InstallerApp {
                     ui.painter()
                         .rect_filled(rect, CornerRadius::same(8), UI_SURFACE_SUBTLE);
                 }
+                let clipped = ui.painter().with_clip_rect(rect.shrink2(Vec2::new(4.0, 0.0)));
                 let dot_col = if disk_low { UI_CORAL } else { UI_BLUE };
-                ui.painter().circle_filled(
+                clipped.circle_filled(
                     egui::pos2(rect.min.x + 10.0, rect.center().y),
                     4.0,
                     dot_col,
                 );
-                ui.painter().text(
+                clipped.text(
                     egui::pos2(rect.min.x + 22.0, rect.min.y + 9.0),
                     egui::Align2::LEFT_CENTER,
                     &self.install_dir,
@@ -1960,7 +2100,7 @@ impl InstallerApp {
                     Some(avail) => format!("剩余 {}", crate::model::format_bytes_human(avail)),
                     None => "点击更换安装位置".to_string(),
                 };
-                ui.painter().text(
+                clipped.text(
                     egui::pos2(rect.min.x + 22.0, rect.min.y + 25.0),
                     egui::Align2::LEFT_CENTER,
                     sub,
@@ -1993,7 +2133,10 @@ impl InstallerApp {
                     self.start_install();
                 }
             } else if let Some(handle) = &self.worker {
-                if subtle_border_btn(ui, "跳过当前").clicked() {
+                if subtle_border_btn(ui, "跳过安装器")
+                    .on_hover_text("仅跳过当前阻塞的 EXE/MSI 安装程序，不影响并行解压中的 ZIP；如需跳过单个 ZIP 请点该行右侧「跳过」")
+                    .clicked()
+                {
                     handle.skip_gen.fetch_add(1, Ordering::SeqCst);
                 }
                 if danger_btn(ui, "停止").clicked() {
@@ -2134,7 +2277,9 @@ impl InstallerApp {
         }
 
         let is_extracting = self.extract_worker.is_some();
-        let has_top_modal = self.completion_modal.is_some();
+        let has_top_modal = self.completion_modal.is_some()
+            || self.rescan_modal.is_some()
+            || self.conflict_guard_modal.is_some();
         let mut close_now = false;
 
         if !is_extracting && !has_top_modal && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -2278,14 +2423,23 @@ impl InstallerApp {
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.add_enabled_ui(!is_busy, |ui| {
+                                let visible_ids: HashSet<String> = self
+                                    .desktop_items
+                                    .iter()
+                                    .filter(|i| self.desktop_item_matches_current_filter(i))
+                                    .map(|i| i.id.clone())
+                                    .collect();
                                 if subtle_text_btn(ui, "全不选").clicked() {
                                     for i in &mut self.desktop_items {
-                                        i.selected = false;
+                                        if visible_ids.contains(&i.id) {
+                                            i.selected = false;
+                                        }
                                     }
                                 }
                                 if subtle_text_btn(ui, "全选原包").clicked() {
                                     for i in &mut self.desktop_items {
-                                        if i.kind.is_direct_installer()
+                                        if visible_ids.contains(&i.id)
+                                            && i.kind.is_direct_installer()
                                             && !matches!(i.status, ExtractStatus::AlreadyExists)
                                         {
                                             i.selected = true;
@@ -2294,10 +2448,12 @@ impl InstallerApp {
                                 }
                                 if subtle_text_btn(ui, "全选可提").clicked() {
                                     for i in &mut self.desktop_items {
-                                        if !matches!(
-                                            i.status,
-                                            ExtractStatus::AlreadyExists | ExtractStatus::Done
-                                        ) {
+                                        if visible_ids.contains(&i.id)
+                                            && !matches!(
+                                                i.status,
+                                                ExtractStatus::AlreadyExists | ExtractStatus::Done
+                                            )
+                                        {
                                             i.selected = true;
                                         }
                                     }
@@ -2709,7 +2865,7 @@ impl InstallerApp {
             return;
         };
 
-        let mut close_now = false;
+        let mut close_now = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         let mut goto_install = false;
         let mut open_dir = false;
         let mut open_report = false;
@@ -2885,9 +3041,31 @@ impl InstallerApp {
             return;
         };
 
-        let mut action: Option<&'static str> = None;
+        let mut action: Option<&'static str> = if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            Some("cancel")
+        } else {
+            None
+        };
+
+        // 全屏点击拦截遮罩（Foreground）+ 弹窗主体（Tooltip），杜绝穿透修改主列表导致确认清单与实装队列错位
+        let screen = ctx.screen_rect();
+        egui::Area::new(egui::Id::new("conflict_guard_backdrop"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let (_, resp) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+                ui.painter().rect_filled(
+                    screen,
+                    CornerRadius::ZERO,
+                    Color32::from_rgba_unmultiplied(30, 34, 43, 88),
+                );
+                if resp.clicked() {
+                    action = Some("cancel");
+                }
+            });
 
         egui::Window::new("conflict_guard_modal")
+            .order(egui::Order::Tooltip)
             .title_bar(false)
             .collapsible(false)
             .resizable(false)
@@ -3015,28 +3193,23 @@ impl InstallerApp {
         match action {
             Some("skip_installed") => {
                 self.conflict_guard_modal = None;
+                let safe_list: Vec<AppItem> = modal
+                    .snapshot_items
+                    .into_iter()
+                    .filter(|i| !i.installed_locally)
+                    .collect();
+                let safe_keys: HashSet<&str> =
+                    safe_list.iter().map(|i| i.rel_path.as_str()).collect();
                 for item in &mut self.items {
-                    if item.installed_locally {
+                    if item.installed_locally && !safe_keys.contains(item.rel_path.as_str()) {
                         item.selected = false;
                     }
                 }
-                let safe_list: Vec<AppItem> = self
-                    .items
-                    .iter()
-                    .filter(|i| i.selected && !i.installed_locally)
-                    .cloned()
-                    .collect();
                 self.launch_install_queue(safe_list);
             }
             Some("force_all") => {
                 self.conflict_guard_modal = None;
-                let all_selected: Vec<AppItem> = self
-                    .items
-                    .iter()
-                    .filter(|i| i.selected)
-                    .cloned()
-                    .collect();
-                self.launch_install_queue(all_selected);
+                self.launch_install_queue(modal.snapshot_items);
             }
             Some("cancel") => {
                 self.conflict_guard_modal = None;

@@ -146,9 +146,12 @@ where
     items
 }
 
-/// 一键为 packages/ 中尚无版本号的文件名补全 -v<版本号>
-pub fn rename_packages_with_versions(items: &[AppItem]) -> (usize, Vec<String>) {
+/// 一键为 packages/ 中尚无版本号的文件名补全 -v<版本号>，返回 (成功数, [(旧rel_path, 新rel_path)], 日志)
+pub fn rename_packages_with_versions(
+    items: &[AppItem],
+) -> (usize, Vec<(String, String)>, Vec<String>) {
     let mut renamed = 0usize;
+    let mut renamed_pairs = Vec::new();
     let mut logs = Vec::new();
 
     for item in items {
@@ -187,6 +190,11 @@ pub fn rename_packages_with_versions(items: &[AppItem]) -> (usize, Vec<String>) 
         match fs::rename(&item.full_path, &new_path) {
             Ok(()) => {
                 renamed += 1;
+                let new_rel = match item.rel_path.rsplit_once('/') {
+                    Some((prefix, _)) => format!("{}/{}", prefix, new_name),
+                    None => new_name.clone(),
+                };
+                renamed_pairs.push((item.rel_path.clone(), new_rel));
                 logs.push(format!(
                     "已补全版本文件名: {} -> {}",
                     item.full_path
@@ -202,7 +210,7 @@ pub fn rename_packages_with_versions(items: &[AppItem]) -> (usize, Vec<String>) 
         }
     }
 
-    (renamed, logs)
+    (renamed, renamed_pairs, logs)
 }
 
 /// 批量读取多个 Windows EXE 文件的 PE ProductVersion / FileVersion（原生 Win32 version.dll，<1ms）
@@ -219,7 +227,7 @@ pub fn query_exe_versions_batch(paths: &[PathBuf]) -> HashMap<String, String> {
     map
 }
 
-fn enrich_package_versions(items: &mut [AppItem], install_dir: &str) {
+fn enrich_package_versions(items: &mut [AppItem], _install_dir: &str) {
     let mut query_paths: Vec<PathBuf> = Vec::new();
     // item_idx -> probe_exe_path
     let mut probe_map: Vec<(usize, PathBuf)> = Vec::new();
@@ -228,20 +236,10 @@ fn enrich_package_versions(items: &mut [AppItem], install_dir: &str) {
         if item.version.is_some() {
             continue;
         }
-        match item.kind {
-            InstallerKind::ZipPortable => {
-                // 若本机安装目录里已经解压过该绿色包，顺手读取里面主程序的版本号
-                let installed_sub = Path::new(install_dir.trim()).join(&item.name);
-                if let Some(exe) = find_shallow_exe(&installed_sub) {
-                    query_paths.push(exe.clone());
-                    probe_map.push((idx, exe));
-                }
-            }
-            InstallerKind::Msi => {}
-            _ => {
-                query_paths.push(item.full_path.clone());
-                probe_map.push((idx, item.full_path.clone()));
-            }
+        // 严禁把本机已安装目录里的旧 EXE 版本冒充为 ZIP 安装包版本（否则新版无版本号 ZIP 恒判 SameVersion）
+        if !matches!(item.kind, InstallerKind::ZipPortable | InstallerKind::Msi) {
+            query_paths.push(item.full_path.clone());
+            probe_map.push((idx, item.full_path.clone()));
         }
     }
 
@@ -309,6 +307,10 @@ fn collect_dir(
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
+            // 安全跳过符号链接目录，防止循环软链导致异常递归
+            if entry.file_type().map(|t| t.is_symlink()).unwrap_or(false) {
+                continue;
+            }
             // 最多递归 2 层，第一层子文件夹名作为分类名
             if depth < 2 {
                 let sub_cat = if depth == 0 {
@@ -449,13 +451,16 @@ fn collect_installed_index(install_dir: &str) -> InstalledIndex {
         win32_native::collect_app_paths(&mut index.app_paths);
     }
 
-    // 2. 目标安装目录中已存在的子目录
+    // 2. 目标安装目录中已存在的子目录（跳过安全覆盖产生的 .bak_ 备份目录，防止污染已装检测）
     let target_root = Path::new(install_dir.trim());
     if target_root.is_dir() {
         if let Ok(rd) = fs::read_dir(target_root) {
             for e in rd.flatten() {
                 if e.path().is_dir() {
                     if let Some(n) = e.file_name().to_str() {
+                        if n.contains(".bak_") {
+                            continue;
+                        }
                         let non_empty = fs::read_dir(e.path())
                             .ok()
                             .and_then(|mut it| it.next())
@@ -902,18 +907,43 @@ fn is_generic_pe_token(tok: &str) -> bool {
     )
 }
 
+/// 词边界感知的子串匹配：要求命中词前后为字符串边界或非 ASCII 字母数字，防止 "code" 误中 "codec"、"note" 误中 "onenote"
+fn contains_as_word(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let bytes = haystack.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel) = haystack[start..].find(needle) {
+        let pos = start + rel;
+        let end = pos + needle.len();
+        let left_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric();
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        // 安全前推到下一个 UTF-8 字符边界
+        if let Some(ch) = haystack[pos..].chars().next() {
+            start = pos + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    false
+}
+
 fn token_matches_record(tok: &str, rec: &InstalledRecord) -> bool {
     let kw = &rec.display_name_lower;
-    if kw == tok
-        || kw.starts_with(&format!("{} ", tok))
-        || kw.starts_with(&format!("{}-", tok))
-        || kw.starts_with(&format!("{}_", tok))
-        || (tok.chars().count() >= 4 && kw.contains(tok))
-    {
+    if kw == tok || (tok.chars().count() >= 4 && contains_as_word(kw, tok)) {
         return true;
     }
     if let Some(ref loc) = rec.install_location_lower {
-        if tok.chars().count() >= 4 && loc.contains(tok) {
+        // 仅比对安装目录最末一级目录名，避免父路径关键词误命中
+        let leaf = Path::new(loc.trim_end_matches(['\\', '/']))
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(loc.as_str());
+        if leaf == tok || (tok.chars().count() >= 4 && contains_as_word(leaf, tok)) {
             return true;
         }
     }
@@ -1121,4 +1151,88 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
         return false;
     }
     haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_word_boundary_matching_avoids_false_positives() {
+        let rec_codec = InstalledRecord {
+            display_name: "K-Lite Codec Pack".to_string(),
+            display_name_lower: "k-lite codec pack".to_string(),
+            display_version: Some("18.0".to_string()),
+            install_location_lower: Some(r"c:\program files\k-lite codec pack".to_string()),
+            source_kind: "系统注册表",
+        };
+        assert!(!token_matches_record("code", &rec_codec));
+
+        let rec_onenote = InstalledRecord {
+            display_name: "Microsoft OneNote".to_string(),
+            display_name_lower: "microsoft onenote".to_string(),
+            display_version: Some("16.0".to_string()),
+            install_location_lower: Some(r"c:\program files\microsoft office\onenote".to_string()),
+            source_kind: "系统注册表",
+        };
+        assert!(!token_matches_record("note", &rec_onenote));
+
+        let rec_vscode = InstalledRecord {
+            display_name: "Microsoft Visual Studio Code".to_string(),
+            display_name_lower: "microsoft visual studio code".to_string(),
+            display_version: Some("1.96.0".to_string()),
+            install_location_lower: Some(r"d:\apps\vscode".to_string()),
+            source_kind: "系统注册表",
+        };
+        assert!(token_matches_record("code", &rec_vscode));
+        assert!(token_matches_record("vscode", &rec_vscode));
+        // 父路径含 "apps" 不得误命中
+        assert!(!token_matches_record("apps", &rec_vscode));
+    }
+
+    #[test]
+    fn test_bak_dirs_ignored_and_zip_version_not_polluted_by_local_install() {
+        let root = std::env::temp_dir().join("panda-scanner-bak-zip-test");
+        let _ = fs::remove_dir_all(&root);
+        let install_dir = root.join("installed");
+        let pkg_dir = root.join("packages");
+        let bak_dir = install_dir.join("MyTool.bak_20261226_100000");
+        fs::create_dir_all(&bak_dir).unwrap();
+        fs::create_dir_all(&pkg_dir).unwrap();
+        fs::write(bak_dir.join("MyTool.exe"), b"MZ").unwrap();
+
+        // .bak_ 目录绝不应出现在安装目录索引中
+        let idx = collect_installed_index(&install_dir.display().to_string());
+        assert!(
+            !idx.records
+                .iter()
+                .any(|r| r.display_name.contains(".bak_")),
+            ".bak_ 备份目录不应污染已安装索引"
+        );
+
+        // 无版本号 ZIP 不应反向从本机目录偷取旧版本
+        let zip_path = pkg_dir.join("MyTool.zip");
+        fs::write(&zip_path, b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0").unwrap();
+        let mut items = vec![AppItem {
+            rel_path: "MyTool.zip".to_string(),
+            full_path: zip_path,
+            name: "MyTool".to_string(),
+            version: None,
+            category: "默认".to_string(),
+            kind: InstallerKind::ZipPortable,
+            size_bytes: 22,
+            silent_args: String::new(),
+            installed_locally: true,
+            installed_version: Some("1.0.0".to_string()),
+            installed_source: None,
+            install_relation: crate::model::InstallRelation::InstalledUnknownVersion,
+            selected: false,
+            status: InstallStatus::Pending,
+        }];
+        enrich_package_versions(&mut items, &install_dir.display().to_string());
+        assert_eq!(items[0].version, None);
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

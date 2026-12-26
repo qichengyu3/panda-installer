@@ -65,8 +65,8 @@ fn run_app() -> eframe::Result<()> {
 
     let (init_w, init_h, init_zoom, restore_phys_pos) = if let Some(ref st) = saved_win {
         (
-            st.logical_w.clamp(640.0, 1800.0),
-            st.logical_h.clamp(440.0, 1200.0),
+            st.logical_w.clamp(680.0, 1800.0),
+            st.logical_h.clamp(460.0, 1200.0),
             st.ui_zoom.clamp(0.70, 1.25),
             Some((st.phys_x, st.phys_y)),
         )
@@ -77,117 +77,134 @@ fn run_app() -> eframe::Result<()> {
     let force_warp = std::env::var("PANDA_FORCE_WARP").is_ok();
     let use_wgpu = has_usable_wgpu_adapter(force_warp);
 
-    let viewport = egui::ViewportBuilder::default()
-        .with_title(title.clone())
-        .with_icon(icon::panda_window_icon())
-        .with_transparent(false)
-        .with_inner_size([init_w, init_h])
-        .with_min_inner_size([680.0, 460.0]);
+    let launch_with_renderer = |renderer: eframe::Renderer| -> eframe::Result<()> {
+        let viewport = egui::ViewportBuilder::default()
+            .with_title(title.clone())
+            .with_icon(icon::panda_window_icon())
+            .with_transparent(false)
+            .with_inner_size([init_w, init_h])
+            .with_min_inner_size([680.0, 460.0]);
 
-    let wgpu_setup = egui_wgpu::WgpuSetup::CreateNew(egui_wgpu::WgpuSetupCreateNew {
-        instance_descriptor: wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::DX12 | wgpu::Backends::VULKAN,
-            flags: wgpu::InstanceFlags::empty(),
-            backend_options: wgpu::BackendOptions {
-                dx12: wgpu::Dx12BackendOptions {
-                    // 使用 Windows 系统自带的 d3dcompiler_47.dll (FXC)，不依赖外部 dxcompiler.dll
-                    shader_compiler: wgpu::Dx12Compiler::Fxc,
+        let wgpu_setup = egui_wgpu::WgpuSetup::CreateNew(egui_wgpu::WgpuSetupCreateNew {
+            instance_descriptor: wgpu::InstanceDescriptor {
+                backends: wgpu::Backends::DX12 | wgpu::Backends::VULKAN,
+                flags: wgpu::InstanceFlags::empty(),
+                backend_options: wgpu::BackendOptions {
+                    dx12: wgpu::Dx12BackendOptions {
+                        // 使用 Windows 系统自带的 d3dcompiler_47.dll (FXC)，不依赖外部 dxcompiler.dll
+                        shader_compiler: wgpu::Dx12Compiler::Fxc,
+                    },
+                    ..Default::default()
                 },
-                ..Default::default()
             },
-        },
-        power_preference: wgpu::PowerPreference::LowPower,
-        native_adapter_selector: Some(Arc::new(move |adapters, surface| {
-            let mut candidates: Vec<(i32, &wgpu::Adapter)> = adapters
-                .iter()
-                .filter(|a| surface.map(|s| a.is_surface_supported(s)).unwrap_or(true))
-                .filter(|a| !force_warp || a.get_info().device_type == wgpu::DeviceType::Cpu)
-                .map(|a| {
-                    let info = a.get_info();
-                    let type_score = match info.device_type {
-                        wgpu::DeviceType::DiscreteGpu => 400,
-                        wgpu::DeviceType::IntegratedGpu => 300,
-                        wgpu::DeviceType::VirtualGpu => 200,
-                        wgpu::DeviceType::Other => 150,
-                        wgpu::DeviceType::Cpu => 100,
-                    };
-                    let backend_score = match info.backend {
-                        wgpu::Backend::Dx12 => 30,
-                        wgpu::Backend::Vulkan => 20,
-                        wgpu::Backend::Gl => 10,
-                        _ => 0,
-                    };
-                    (type_score + backend_score, a)
-                })
-                .collect();
-
-            candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
-
-            if let Some((_, best)) = candidates.first() {
-                Ok((*best).clone())
-            } else {
-                let summary: Vec<String> = adapters
+            power_preference: wgpu::PowerPreference::LowPower,
+            native_adapter_selector: Some(Arc::new(move |adapters, surface| {
+                let mut candidates: Vec<(i32, &wgpu::Adapter)> = adapters
                     .iter()
+                    .filter(|a| surface.map(|s| a.is_surface_supported(s)).unwrap_or(true))
+                    .filter(|a| !force_warp || a.get_info().device_type == wgpu::DeviceType::Cpu)
                     .map(|a| {
-                        let i = a.get_info();
-                        format!("{} ({:?}, {:?})", i.name, i.backend, i.device_type)
+                        let info = a.get_info();
+                        let type_score = match info.device_type {
+                            wgpu::DeviceType::DiscreteGpu => 400,
+                            wgpu::DeviceType::IntegratedGpu => 300,
+                            wgpu::DeviceType::VirtualGpu => 200,
+                            wgpu::DeviceType::Other => 150,
+                            wgpu::DeviceType::Cpu => 100,
+                        };
+                        let backend_score = match info.backend {
+                            wgpu::Backend::Dx12 => 30,
+                            wgpu::Backend::Vulkan => 20,
+                            wgpu::Backend::Gl => 10,
+                            _ => 0,
+                        };
+                        (type_score + backend_score, a)
                     })
                     .collect();
-                Err(format!(
-                    "未找到兼容的图形适配器（已枚举 {} 个: [{}]）",
-                    adapters.len(),
-                    summary.join(", ")
-                ))
-            }
-        })),
-        device_descriptor: Arc::new(|adapter| {
-            let limits = adapter.limits();
-            let base = if adapter.get_info().backend == wgpu::Backend::Gl {
-                wgpu::Limits::downlevel_webgl2_defaults()
-            } else {
-                wgpu::Limits::downlevel_defaults()
-            };
-            wgpu::DeviceDescriptor {
-                label: Some("panda_installer_wgpu_device"),
-                required_features: wgpu::Features::default(),
-                required_limits: wgpu::Limits {
-                    max_texture_dimension_2d: limits.max_texture_dimension_2d.min(8192),
-                    ..base.using_resolution(limits)
-                },
-                memory_hints: wgpu::MemoryHints::MemoryUsage,
-            }
-        }),
-        trace_path: None,
-    });
 
-    let options = eframe::NativeOptions {
-        viewport,
-        renderer: if use_wgpu {
-            eframe::Renderer::Wgpu
-        } else {
-            eframe::Renderer::Glow
-        },
-        hardware_acceleration: eframe::HardwareAcceleration::Preferred,
-        wgpu_options: egui_wgpu::WgpuConfiguration {
-            wgpu_setup,
+                candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
+
+                if let Some((_, best)) = candidates.first() {
+                    Ok((*best).clone())
+                } else {
+                    let summary: Vec<String> = adapters
+                        .iter()
+                        .map(|a| {
+                            let i = a.get_info();
+                            format!("{} ({:?}, {:?})", i.name, i.backend, i.device_type)
+                        })
+                        .collect();
+                    Err(format!(
+                        "未找到兼容的图形适配器（已枚举 {} 个: [{}]）",
+                        adapters.len(),
+                        summary.join(", ")
+                    ))
+                }
+            })),
+            device_descriptor: Arc::new(|adapter| {
+                let limits = adapter.limits();
+                let base = if adapter.get_info().backend == wgpu::Backend::Gl {
+                    wgpu::Limits::downlevel_webgl2_defaults()
+                } else {
+                    wgpu::Limits::downlevel_defaults()
+                };
+                wgpu::DeviceDescriptor {
+                    label: Some("panda_installer_wgpu_device"),
+                    required_features: wgpu::Features::default(),
+                    required_limits: wgpu::Limits {
+                        max_texture_dimension_2d: limits.max_texture_dimension_2d.min(8192),
+                        ..base.using_resolution(limits)
+                    },
+                    memory_hints: wgpu::MemoryHints::MemoryUsage,
+                }
+            }),
+            trace_path: None,
+        });
+
+        let options = eframe::NativeOptions {
+            viewport,
+            renderer,
+            hardware_acceleration: eframe::HardwareAcceleration::Preferred,
+            wgpu_options: egui_wgpu::WgpuConfiguration {
+                wgpu_setup,
+                ..Default::default()
+            },
             ..Default::default()
-        },
-        ..Default::default()
+        };
+
+        let title_c = title.clone();
+        let state_path_c = window_state_path.clone();
+        eframe::run_native(
+            "熊猫装机盒",
+            options,
+            Box::new(move |cc| {
+                Ok(Box::new(ui::InstallerApp::new(
+                    cc,
+                    title_c,
+                    state_path_c,
+                    [init_w, init_h],
+                    init_zoom,
+                    restore_phys_pos,
+                )))
+            }),
+        )
     };
 
-    eframe::run_native(
-        "熊猫装机盒",
-        options,
-        Box::new(move |cc| {
-            Ok(Box::new(ui::InstallerApp::new(
-                cc,
-                title,
-                window_state_path,
-                init_zoom,
-                restore_phys_pos,
-            )))
-        }),
-    )
+    if use_wgpu {
+        match launch_with_renderer(eframe::Renderer::Wgpu) {
+            Ok(()) => Ok(()),
+            Err(wgpu_err) => {
+                // wgpu 实际创建 Surface/Device 失败时自动无感降级到 OpenGL (Glow)
+                write_startup_error(&format!(
+                    "wgpu 初始化失败，已自动尝试降级为 OpenGL(Glow) 渲染：{}\n",
+                    wgpu_err
+                ));
+                launch_with_renderer(eframe::Renderer::Glow)
+            }
+        }
+    } else {
+        launch_with_renderer(eframe::Renderer::Glow)
+    }
 }
 
 fn install_panic_handler() {
