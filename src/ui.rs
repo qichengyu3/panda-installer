@@ -22,39 +22,40 @@ use std::time::{Duration, Instant};
 
 const MAX_LOGS: usize = 500;
 
-// 严格对齐参考设计 index.html 的极简纯白皇室蓝设计系统
+// 极简纯白双色设计系统（主色调统一为：浅蓝色 + 浅红色）
 const UI_WHITE: Color32 = Color32::from_rgb(255, 255, 255); // 纯白主画布 #FFFFFF
-const UI_SURFACE_SUBTLE: Color32 = Color32::from_rgb(247, 247, 251); // 极轻悬停灰 #F7F7FB
-const UI_SELECTED_BG: Color32 = Color32::from_rgb(242, 246, 255); // 勾选行柔和天蓝底 #F2F6FF
-const UI_BORDER: Color32 = Color32::from_rgb(228, 228, 236); // 极细描边 #E4E4EC
-const UI_TRACK: Color32 = Color32::from_rgb(231, 231, 239); // 进度条底轨 #E7E7EF
-const UI_INK: Color32 = Color32::from_rgb(29, 30, 38); // #1D1E26 主标题与深墨字
-const UI_SLATE: Color32 = Color32::from_rgb(78, 80, 92); // #4E505C 侧栏与次级正文
-const UI_MUTED: Color32 = Color32::from_rgb(163, 165, 177); // #A3A5B1 说明/占位/未激活导航
-const UI_BLUE: Color32 = Color32::from_rgb(60, 123, 246); // #3C7BF6 参考原版皇室蓝主色
-const UI_BLUE_SOFT: Color32 = Color32::from_rgb(236, 243, 255); // 浅天蓝徽章底
-const UI_GREEN: Color32 = Color32::from_rgb(22, 163, 74); // #16A34A 成功翠绿
-const UI_GREEN_SOFT: Color32 = Color32::from_rgb(236, 250, 241); // 浅绿徽章底
-const UI_AMBER: Color32 = Color32::from_rgb(217, 119, 6); // #D97706 提示琥珀
-const UI_AMBER_SOFT: Color32 = Color32::from_rgb(254, 246, 230); // 浅琥珀底
-const UI_CORAL: Color32 = Color32::from_rgb(255, 77, 94); // #FF4D5E 参考原版珊瑚红强调
-const UI_CORAL_SOFT: Color32 = Color32::from_rgb(255, 242, 244); // 浅珊瑚红底
+const UI_SURFACE_SUBTLE: Color32 = Color32::from_rgb(247, 248, 252); // 极轻悬停灰 #F7F8FC
+const UI_SELECTED_BG: Color32 = Color32::from_rgb(241, 247, 255); // 勾选行柔和浅蓝底 #F1F7FF
+const UI_BORDER: Color32 = Color32::from_rgb(228, 231, 240); // 极细描边 #E4E7F0
+const UI_TRACK: Color32 = Color32::from_rgb(232, 235, 244); // 进度条底轨 #E8EBF4
+const UI_INK: Color32 = Color32::from_rgb(29, 32, 42); // #1D202A 主标题与深墨字
+const UI_SLATE: Color32 = Color32::from_rgb(78, 84, 98); // #4E5462 次级正文
+const UI_MUTED: Color32 = Color32::from_rgb(160, 166, 180); // #A0A6B4 说明/占位文字
+const UI_BLUE: Color32 = Color32::from_rgb(96, 165, 250); // #60A5FA 清爽浅蓝色主色
+const UI_BLUE_HOVER: Color32 = Color32::from_rgb(59, 130, 246); // #3B82F6 浅蓝悬停加深
+const UI_BLUE_SOFT: Color32 = Color32::from_rgb(236, 244, 255); // #ECF4FF 浅蓝徽章底
+const UI_BLUE_TEXT: Color32 = Color32::from_rgb(59, 130, 246); // #3B82F6 浅蓝徽章文字
+const UI_CORAL: Color32 = Color32::from_rgb(248, 113, 128); // #F87180 柔和浅红色强调
+const UI_CORAL_HOVER: Color32 = Color32::from_rgb(239, 86, 104); // #EF5668 浅红悬停加深
+const UI_CORAL_SOFT: Color32 = Color32::from_rgb(255, 240, 242); // #FFF0F2 浅红徽章底
+const UI_CORAL_TEXT: Color32 = Color32::from_rgb(225, 76, 94); // #E14C5E 浅红徽章文字
+const UI_CORAL_BORDER: Color32 = Color32::from_rgb(253, 207, 212); // #FDCFD4 浅红细描边
 
 fn royal_blue_shadow() -> Shadow {
     Shadow {
-        offset: [0, 8],
-        blur: 20,
+        offset: [0, 7],
+        blur: 18,
         spread: 0,
-        color: Color32::from_rgba_unmultiplied(60, 123, 246, 98),
+        color: Color32::from_rgba_unmultiplied(96, 165, 250, 86),
     }
 }
 
-fn amber_extract_shadow() -> Shadow {
+fn soft_red_shadow() -> Shadow {
     Shadow {
         offset: [0, 6],
         blur: 16,
         spread: 0,
-        color: Color32::from_rgba_unmultiplied(245, 158, 11, 105),
+        color: Color32::from_rgba_unmultiplied(248, 113, 128, 86),
     }
 }
 
@@ -1317,7 +1318,7 @@ impl InstallerApp {
                                                         None => "可升级".to_string(),
                                                     },
                                                     UI_BLUE_SOFT,
-                                                    UI_BLUE,
+                                                    UI_BLUE_TEXT,
                                                 ),
                                                 InstallRelation::DowngradeRisk => (
                                                     match &item.installed_version {
@@ -1325,17 +1326,17 @@ impl InstallerApp {
                                                         None => "⚠ 降级风险".to_string(),
                                                     },
                                                     UI_CORAL_SOFT,
-                                                    UI_CORAL,
+                                                    UI_CORAL_TEXT,
                                                 ),
                                                 InstallRelation::SameVersion => (
                                                     "本机已装同版".to_string(),
-                                                    UI_GREEN_SOFT,
-                                                    UI_GREEN,
+                                                    UI_CORAL_SOFT,
+                                                    UI_CORAL_TEXT,
                                                 ),
                                                 _ => (
                                                     "本机已有".to_string(),
-                                                    UI_GREEN_SOFT,
-                                                    UI_GREEN,
+                                                    UI_CORAL_SOFT,
+                                                    UI_CORAL_TEXT,
                                                 ),
                                             };
                                             let tip = item
@@ -1410,13 +1411,13 @@ impl InstallerApp {
                                                 );
                                             }
                                             InstallStatus::Success => {
-                                                soft_badge(ui, "已完成", UI_GREEN_SOFT, UI_GREEN);
+                                                soft_badge(ui, "已完成", UI_BLUE_SOFT, UI_BLUE_TEXT);
                                             }
                                             InstallStatus::Skipped => {
-                                                soft_badge(ui, "已跳过", UI_AMBER_SOFT, UI_AMBER);
+                                                soft_badge(ui, "已跳过", UI_CORAL_SOFT, UI_CORAL_TEXT);
                                             }
                                             InstallStatus::Failed(err) => {
-                                                soft_badge(ui, "失败", UI_CORAL_SOFT, UI_CORAL)
+                                                soft_badge(ui, "失败", UI_CORAL_SOFT, UI_CORAL_TEXT)
                                                     .on_hover_text(err);
                                             }
                                         }
@@ -1642,9 +1643,9 @@ impl InstallerApp {
                                         UI_WHITE,
                                     )
                                 } else if item.kind.is_direct_installer() {
-                                    ("PKG", UI_GREEN_SOFT, UI_GREEN)
+                                    ("PKG", UI_BLUE_SOFT, UI_BLUE_TEXT)
                                 } else {
-                                    ("LNK", UI_BLUE_SOFT, UI_BLUE)
+                                    ("LNK", UI_CORAL_SOFT, UI_CORAL_TEXT)
                                 };
                                 mini_thumb(ui, badge_txt, badge_bg, badge_fg);
                                 ui.add_space(8.0);
@@ -1693,9 +1694,9 @@ impl InstallerApp {
                                                 RichText::new(format!("· {}", warn))
                                                     .size(11.5)
                                                     .color(if is_active_blue {
-                                                        Color32::from_rgb(255, 240, 180)
+                                                        Color32::from_rgb(255, 228, 232)
                                                     } else {
-                                                        UI_AMBER
+                                                        UI_CORAL_TEXT
                                                     }),
                                             );
                                         }
@@ -1716,10 +1717,10 @@ impl InstallerApp {
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| match &item.status {
                                         ExtractStatus::Pending => {
-                                            soft_badge(ui, "可提取", UI_BLUE_SOFT, UI_BLUE);
+                                            soft_badge(ui, "可提取", UI_BLUE_SOFT, UI_BLUE_TEXT);
                                         }
                                         ExtractStatus::AlreadyExists => {
-                                            soft_badge(ui, "已有", UI_AMBER_SOFT, UI_AMBER);
+                                            soft_badge(ui, "已有", UI_CORAL_SOFT, UI_CORAL_TEXT);
                                         }
                                         ExtractStatus::Extracting => {
                                             soft_badge(
@@ -1732,13 +1733,13 @@ impl InstallerApp {
                                             );
                                         }
                                         ExtractStatus::Done => {
-                                            soft_badge(ui, "已提取", UI_GREEN_SOFT, UI_GREEN);
+                                            soft_badge(ui, "已提取", UI_BLUE_SOFT, UI_BLUE_TEXT);
                                         }
                                         ExtractStatus::Skipped => {
                                             soft_badge(ui, "已取消", UI_SURFACE_SUBTLE, UI_MUTED);
                                         }
                                         ExtractStatus::Failed(err) => {
-                                            soft_badge(ui, "失败", UI_CORAL_SOFT, UI_CORAL)
+                                            soft_badge(ui, "失败", UI_CORAL_SOFT, UI_CORAL_TEXT)
                                                 .on_hover_text(err);
                                         }
                                     },
@@ -2035,7 +2036,7 @@ impl InstallerApp {
                 ui.add_enabled_ui(!has_top_modal, |ui| {
                     // 1. 弹窗顶栏：标题 + 搜索框 + 重新扫描 + 关闭按钮
                     ui.horizontal(|ui| {
-                        soft_badge(ui, "辅助工具", UI_AMBER_SOFT, UI_AMBER);
+                        soft_badge(ui, "辅助工具", UI_CORAL_SOFT, UI_CORAL_TEXT);
                         ui.add_space(4.0);
                         ui.label(
                             RichText::new("本地软件提取")
@@ -2356,9 +2357,9 @@ impl InstallerApp {
                         let row_w = 225.0;
                         let pad = ((ui.available_width() - row_w) * 0.5).max(0.0);
                         ui.add_space(pad);
-                        soft_badge(ui, &format!("成功 {}", modal.success), UI_GREEN_SOFT, UI_GREEN);
-                        soft_badge(ui, &format!("失败 {}", modal.failed), UI_CORAL_SOFT, UI_CORAL);
-                        soft_badge(ui, &format!("跳过 {}", modal.skipped), UI_AMBER_SOFT, UI_AMBER);
+                        soft_badge(ui, &format!("成功 {}", modal.success), UI_BLUE_SOFT, UI_BLUE_TEXT);
+                        soft_badge(ui, &format!("失败 {}", modal.failed), UI_CORAL_SOFT, UI_CORAL_TEXT);
+                        soft_badge(ui, &format!("跳过 {}", modal.skipped), UI_SURFACE_SUBTLE, UI_SLATE);
                     });
 
                     if has_failures {
@@ -2482,7 +2483,7 @@ impl InstallerApp {
             .show(ctx, |ui| {
                 ui.vertical(|ui| {
                     ui.horizontal(|ui| {
-                        soft_badge(ui, "商用防覆盖保护", UI_AMBER_SOFT, UI_AMBER);
+                        soft_badge(ui, "商用防覆盖保护", UI_CORAL_SOFT, UI_CORAL_TEXT);
                         ui.add_space(6.0);
                         ui.label(
                             RichText::new(format!(
@@ -2524,15 +2525,15 @@ impl InstallerApp {
                                             );
                                             let (tag, bg, fg) = match c.relation {
                                                 InstallRelation::DowngradeRisk => {
-                                                    ("⚠ 降级风险", UI_CORAL_SOFT, UI_CORAL)
+                                                    ("⚠ 降级风险", UI_CORAL_SOFT, UI_CORAL_TEXT)
                                                 }
                                                 InstallRelation::CanUpgrade => {
-                                                    ("可升级", UI_BLUE_SOFT, UI_BLUE)
+                                                    ("可升级", UI_BLUE_SOFT, UI_BLUE_TEXT)
                                                 }
                                                 InstallRelation::SameVersion => {
-                                                    ("同版本", UI_GREEN_SOFT, UI_GREEN)
+                                                    ("同版本", UI_CORAL_SOFT, UI_CORAL_TEXT)
                                                 }
-                                                _ => ("本机已有", UI_AMBER_SOFT, UI_AMBER),
+                                                _ => ("本机已有", UI_CORAL_SOFT, UI_CORAL_TEXT),
                                             };
                                             soft_badge(ui, tag, bg, fg);
                                             if c.is_zip {
@@ -2619,7 +2620,7 @@ impl InstallerApp {
     }
 }
 
-/// 右上角醒目「本地软件提取」独立胶囊按钮（活力琥珀橙 + 暖光投影，与蓝色装机安装形成清晰区隔）
+/// 右上角醒目「本地软件提取」独立胶囊按钮（柔和浅红色 + 柔光投影，与浅蓝主按钮形成双色和谐配对）
 fn top_extract_action_btn(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
     let font = egui::FontId::proportional(13.0);
     let text = format!("⬆ {}", label);
@@ -2629,23 +2630,21 @@ fn top_extract_action_btn(ui: &mut egui::Ui, label: &str, active: bool) -> egui:
     let desired = Vec2::new(galley.size().x + 28.0, 32.0);
     let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::click());
 
-    let fill = if active {
-        Color32::from_rgb(217, 119, 6) // #D97706 深琥珀激活态
-    } else if resp.hovered() {
-        Color32::from_rgb(234, 88, 12) // #EA580C 悬停加深
+    let fill = if active || resp.hovered() {
+        UI_CORAL_HOVER
     } else {
-        Color32::from_rgb(245, 158, 11) // #F59E0B 醒目活力橙
+        UI_CORAL
     };
 
     ui.painter()
-        .add(amber_extract_shadow().as_shape(rect, CornerRadius::same(99)));
+        .add(soft_red_shadow().as_shape(rect, CornerRadius::same(99)));
     ui.painter()
         .rect_filled(rect, CornerRadius::same(99), fill);
     if active {
         ui.painter().rect_stroke(
             rect,
             CornerRadius::same(99),
-            Stroke::new(1.5_f32, Color32::from_rgb(254, 243, 199)),
+            Stroke::new(1.5_f32, UI_CORAL_SOFT),
             egui::StrokeKind::Inside,
         );
     }
@@ -2716,7 +2715,7 @@ fn inline_dot_toggle(ui: &mut egui::Ui, label: &str, on: bool) -> egui::Response
 }
 
 fn top_soft_action(ui: &mut egui::Ui, label: &str) -> egui::Response {
-    let btn = egui::Button::new(RichText::new(label).size(11.5).strong().color(UI_BLUE))
+    let btn = egui::Button::new(RichText::new(label).size(11.5).strong().color(UI_BLUE_TEXT))
         .fill(UI_BLUE_SOFT)
         .stroke(Stroke::NONE)
         .corner_radius(CornerRadius::same(99));
@@ -2740,7 +2739,7 @@ fn subtle_border_btn(ui: &mut egui::Ui, label: &str) -> egui::Response {
     ui.add(btn)
 }
 
-/// 标志性皇室蓝蓝光浮起主按钮
+/// 浅蓝色柔和浮起主按钮
 fn royal_primary_btn(ui: &mut egui::Ui, label: &str, enabled: bool) -> egui::Response {
     let desired = Vec2::new(146.0, 36.0);
     let sense = if enabled {
@@ -2753,7 +2752,7 @@ fn royal_primary_btn(ui: &mut egui::Ui, label: &str, enabled: bool) -> egui::Res
         ui.painter()
             .add(royal_blue_shadow().as_shape(rect, CornerRadius::same(99)));
         let bg = if resp.hovered() {
-            Color32::from_rgb(35, 102, 238)
+            UI_BLUE_HOVER
         } else {
             UI_BLUE
         };
@@ -2781,9 +2780,9 @@ fn royal_primary_btn(ui: &mut egui::Ui, label: &str, enabled: bool) -> egui::Res
 }
 
 fn danger_btn(ui: &mut egui::Ui, label: &str) -> egui::Response {
-    let btn = egui::Button::new(RichText::new(label).size(12.5).strong().color(UI_CORAL))
+    let btn = egui::Button::new(RichText::new(label).size(12.5).strong().color(UI_CORAL_TEXT))
         .fill(UI_CORAL_SOFT)
-        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(252, 202, 202)))
+        .stroke(Stroke::new(1.0_f32, UI_CORAL_BORDER))
         .corner_radius(CornerRadius::same(99))
         .min_size(Vec2::new(82.0, 34.0));
     ui.add(btn)
@@ -2799,14 +2798,10 @@ fn kind_thumb_badge(ui: &mut egui::Ui, kind: &InstallerKind, on_blue: bool) {
         (label, Color32::from_rgba_unmultiplied(255, 255, 255, 45), UI_WHITE)
     } else {
         match kind {
-            InstallerKind::ZipPortable => ("ZIP", UI_BLUE_SOFT, UI_BLUE),
-            InstallerKind::Msi => (
-                "MSI",
-                Color32::from_rgb(243, 238, 255),
-                Color32::from_rgb(124, 58, 237),
-            ),
-            _ if kind.is_auto_silent() => ("EXE", UI_GREEN_SOFT, UI_GREEN),
-            _ => ("EXE", UI_AMBER_SOFT, UI_AMBER),
+            InstallerKind::ZipPortable => ("ZIP", UI_BLUE_SOFT, UI_BLUE_TEXT),
+            InstallerKind::Msi => ("MSI", UI_BLUE_SOFT, UI_BLUE_TEXT),
+            _ if kind.is_auto_silent() => ("EXE", UI_BLUE_SOFT, UI_BLUE_TEXT),
+            _ => ("EXE", UI_CORAL_SOFT, UI_CORAL_TEXT),
         }
     };
     mini_thumb(ui, code, bg, fg);
