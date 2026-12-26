@@ -8,7 +8,9 @@ mod scanner;
 mod ui;
 
 use eframe::egui;
+use eframe::egui_wgpu;
 use model::WindowState;
+use std::sync::Arc;
 
 fn main() {
     install_panic_handler();
@@ -54,12 +56,93 @@ fn run_app() -> eframe::Result<()> {
         .with_inner_size([init_w, init_h])
         .with_min_inner_size([680.0, 460.0]);
 
-    // 优先使用 DirectX 12 (wgpu) 渲染：全新重装的 Windows 10/11 即使没装显卡驱动，
-    // 也能自动回退到系统内置 DirectX WARP 软渲染正常打开，彻底解决 OpenGL 1.1 静默闪退问题
+    // 显式开启 DX12 + Vulkan + GL 后端，并允许自动回退到 Windows 内置的
+    // Microsoft Basic Render Driver (DX12 WARP 软件渲染)，确保未装显卡驱动的全新 Win10/11 也能稳定启动
+    let force_warp = std::env::var("PANDA_FORCE_WARP").is_ok();
+    let wgpu_setup = egui_wgpu::WgpuSetup::CreateNew(egui_wgpu::WgpuSetupCreateNew {
+        instance_descriptor: wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::DX12 | wgpu::Backends::VULKAN | wgpu::Backends::GL,
+            flags: wgpu::InstanceFlags::empty(),
+            backend_options: wgpu::BackendOptions {
+                dx12: wgpu::Dx12BackendOptions {
+                    // 使用 Windows 系统自带的 d3dcompiler_47.dll (FXC)，不依赖外部 dxcompiler.dll
+                    shader_compiler: wgpu::Dx12Compiler::Fxc,
+                },
+                ..Default::default()
+            },
+        },
+        power_preference: wgpu::PowerPreference::LowPower,
+        native_adapter_selector: Some(Arc::new(move |adapters, surface| {
+            let mut candidates: Vec<(i32, &wgpu::Adapter)> = adapters
+                .iter()
+                .filter(|a| surface.map(|s| a.is_surface_supported(s)).unwrap_or(true))
+                .filter(|a| !force_warp || a.get_info().device_type == wgpu::DeviceType::Cpu)
+                .map(|a| {
+                    let info = a.get_info();
+                    let type_score = match info.device_type {
+                        wgpu::DeviceType::DiscreteGpu => 400,
+                        wgpu::DeviceType::IntegratedGpu => 300,
+                        wgpu::DeviceType::VirtualGpu => 200,
+                        wgpu::DeviceType::Other => 150,
+                        wgpu::DeviceType::Cpu => 100,
+                    };
+                    let backend_score = match info.backend {
+                        wgpu::Backend::Dx12 => 30,
+                        wgpu::Backend::Vulkan => 20,
+                        wgpu::Backend::Gl => 10,
+                        _ => 0,
+                    };
+                    (type_score + backend_score, a)
+                })
+                .collect();
+
+            candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
+
+            if let Some((_, best)) = candidates.first() {
+                Ok((*best).clone())
+            } else {
+                let summary: Vec<String> = adapters
+                    .iter()
+                    .map(|a| {
+                        let i = a.get_info();
+                        format!("{} ({:?}, {:?})", i.name, i.backend, i.device_type)
+                    })
+                    .collect();
+                Err(format!(
+                    "未找到兼容的图形适配器（已枚举 {} 个: [{}]）",
+                    adapters.len(),
+                    summary.join(", ")
+                ))
+            }
+        })),
+        device_descriptor: Arc::new(|adapter| {
+            let limits = adapter.limits();
+            let base = if adapter.get_info().backend == wgpu::Backend::Gl {
+                wgpu::Limits::downlevel_webgl2_defaults()
+            } else {
+                wgpu::Limits::downlevel_defaults()
+            };
+            wgpu::DeviceDescriptor {
+                label: Some("panda_installer_wgpu_device"),
+                required_features: wgpu::Features::default(),
+                required_limits: wgpu::Limits {
+                    max_texture_dimension_2d: limits.max_texture_dimension_2d.min(8192),
+                    ..base.using_resolution(limits)
+                },
+                memory_hints: wgpu::MemoryHints::MemoryUsage,
+            }
+        }),
+        trace_path: None,
+    });
+
     let options = eframe::NativeOptions {
         viewport,
         renderer: eframe::Renderer::Wgpu,
         hardware_acceleration: eframe::HardwareAcceleration::Preferred,
+        wgpu_options: egui_wgpu::WgpuConfiguration {
+            wgpu_setup,
+            ..Default::default()
+        },
         ..Default::default()
     };
 
