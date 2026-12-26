@@ -286,7 +286,11 @@ impl InstallerApp {
 
     fn render_extract_bottom_bar(&mut self, ui: &mut egui::Ui) {
         let is_extracting = self.extract_worker.is_some();
-        let selected_count = self.desktop_items.iter().filter(|i| i.selected).count();
+        let selected_count = self
+            .desktop_items
+            .iter()
+            .filter(|i| i.selected && self.desktop_item_matches_current_filter(i))
+            .count();
 
         ui.horizontal(|ui| {
             // 左侧目标目录预览
@@ -537,9 +541,7 @@ impl InstallerApp {
                                     .collect();
                                 if subtle_text_btn(ui, "全部不选").clicked() {
                                     for i in &mut self.desktop_items {
-                                        if visible_ids.contains(&i.id) {
-                                            i.selected = false;
-                                        }
+                                        i.selected = false;
                                     }
                                 }
                                 if subtle_text_btn(ui, "未提取").clicked() {
@@ -557,6 +559,9 @@ impl InstallerApp {
                                             } else {
                                                 i.selected = is_unextracted;
                                             }
+                                        } else {
+                                            // 清除其它隐藏标签页的残留勾选，确保所见即所得
+                                            i.selected = false;
                                         }
                                     }
                                     if skipped_dup_lnk > 0 {
@@ -568,9 +573,8 @@ impl InstallerApp {
                                 }
                                 if subtle_text_btn(ui, "全部选择").clicked() {
                                     for i in &mut self.desktop_items {
-                                        if visible_ids.contains(&i.id) {
-                                            i.selected = true;
-                                        }
+                                        // 仅勾选当前筛选标签下可见的项，并清除隐藏标签页的残留勾选
+                                        i.selected = visible_ids.contains(&i.id);
                                     }
                                 }
                             });

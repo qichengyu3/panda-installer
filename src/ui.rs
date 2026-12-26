@@ -573,7 +573,7 @@ impl InstallerApp {
         let selected: Vec<DesktopCandidate> = self
             .desktop_items
             .iter()
-            .filter(|i| i.selected)
+            .filter(|i| i.selected && self.desktop_item_matches_current_filter(i))
             .cloned()
             .collect();
 
@@ -582,8 +582,9 @@ impl InstallerApp {
             return;
         }
 
+        let selected_ids: HashSet<&str> = selected.iter().map(|i| i.id.as_str()).collect();
         for item in &mut self.desktop_items {
-            if item.selected {
+            if selected_ids.contains(item.id.as_str()) {
                 item.status = ExtractStatus::Pending;
             }
         }

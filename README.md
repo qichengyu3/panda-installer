@@ -2,7 +2,7 @@
 
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](./LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Windows_10_%7C_11-0078D6.svg)](https://github.com/qichengyu3/panda-installer/releases)
-[![Release](https://img.shields.io/badge/Release-v1.0.9-60A5FA.svg)](https://github.com/qichengyu3/panda-installer/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v1.0.10-60A5FA.svg)](https://github.com/qichengyu3/panda-installer/releases/latest)
 [![Rust](https://img.shields.io/badge/Built_with-Rust_%2B_egui_%2B_wgpu-orange.svg)](https://www.rust-lang.org/)
 
 > **重装电脑不再一个个点安装！** 原生 Rust 编写的 Windows 10 / 11 纯离线一键软件安装器 —— 单文件零依赖、不依赖 WebView2、不依赖 VC++ 运行库、没装显卡驱动的新装系统也能秒开。
@@ -13,12 +13,12 @@
 
 | 项目 | 说明 |
 | :--- | :--- |
-| **最新版本** | **`v1.0.9`**（优先提取 EXE + 自动拆解套壳 ZIP 抽出 EXE + 3 线程并发提取，详见 [CHANGELOG](./docs/CHANGELOG.md)） |
-| **直接下载** | 👉 **[前往 Releases 下载：熊猫装机盒-v1.0.9.exe](https://github.com/qichengyu3/panda-installer/releases/latest)** |
+| **最新版本** | **`v1.0.10`**（所见即所得分页提取 + 优先 EXE + 套壳 ZIP 拆包 + 3 线程并发，详见 [CHANGELOG](./docs/CHANGELOG.md)） |
+| **直接下载** | 👉 **[前往 Releases 下载：熊猫装机盒-v1.0.10.exe](https://github.com/qichengyu3/panda-installer/releases/latest)** |
 | **文件形态** | 单文件便携运行（约 12.6 MB，静态链接 `+crt-static`，开箱即用无需任何运行库） |
 | **适用系统** | Windows 10（1809–22H2）与 Windows 11 全版本（含未装显卡驱动的全新重装系统） |
 
-### 📝 v1.0.9 正式版特性一览
+### 📝 v1.0.10 正式版特性一览
 
 | 模块 | 核心能力 | 实际效果 |
 | :--- | :--- | :--- |
@@ -54,7 +54,7 @@
 
 ```text
 任意目录/
-├── 熊猫装机盒-v1.0.9.exe     # 本软件单文件主程序
+├── 熊猫装机盒-v1.0.10.exe    # 本软件单文件主程序
 ├── packages/                 # 放入你的 .exe / .msi / .zip 安装包（可建子文件夹分类）
 └── apps.toml                 # 可选：更改设置或退出时自动保存，记住自定义静默参数与并发数
 ```
