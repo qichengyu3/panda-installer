@@ -1,11 +1,11 @@
 [package]
 name = "win-installer"
-version = "0.5.4"
+version = "0.5.5"
 edition = "2021"
 description = "Windows 10/11 原生离线一键软件安装器"
 
 [dependencies]
-eframe = "0.31"
+eframe = { version = "0.31", features = ["wgpu", "glow"] }
 egui = "0.31"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
