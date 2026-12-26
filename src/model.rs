@@ -1170,6 +1170,122 @@ pub fn detect_uac_identity_mismatch() -> Option<String> {
     }
 }
 
+/// 生成用于「同名软件去重」的规范键：
+/// 自动剥离版本号（如 `v2.43.1`、`26.0.0.851`、`导航栏1.0.0`）、副本编号 `(1)`、
+/// 架构/打包词（`x64`/`win`/`windows`/`amd64`/`setup`/`desktop`/`portable`/`免安装版` 等）与空白/连字符，
+/// 同时保留 `dev`/`beta`/`pro`/`studio` 等产品变体词，避免误合并不同版本线（如 Edge 与 Edge Dev）。
+pub fn canonical_dedup_key(raw: &str) -> String {
+    // 1. 先移除常见括号后缀：(1)、(2)、(64bit)、(32bit)、(x64)
+    let mut cleaned = String::with_capacity(raw.len());
+    let chars: Vec<char> = raw.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] == '(' {
+            if let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == ')') {
+                let inner: String = chars[i + 1..i + 1 + rel_end].iter().collect();
+                let inner_low = inner.trim().to_ascii_lowercase();
+                let is_noise_paren = (!inner_low.is_empty()
+                    && inner_low.chars().all(|c| c.is_ascii_digit()))
+                    || matches!(
+                        inner_low.as_str(),
+                        "64bit" | "32bit" | "x64" | "x86" | "amd64" | "arm64" | "win64" | "win32"
+                    );
+                if is_noise_paren {
+                    cleaned.push(' ');
+                    i += rel_end + 2;
+                    continue;
+                }
+            }
+        }
+        cleaned.push(chars[i]);
+        i += 1;
+    }
+
+    // 2. 分词并过滤版本号段与架构/打包修饰词
+    let mut kept = String::new();
+    for tok in cleaned.split(['-', '_', ' ', '(', ')', '[', ']']) {
+        let trimmed = tok.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // 剥离贴在词尾的版本号（如 VMware17.6 / 导航栏1.0.0 / C闲鱼搬运助手v2.1.9）
+        let stripped = strip_trailing_inline_version(trimmed);
+        if stripped.is_empty() {
+            continue;
+        }
+        let low = stripped.to_lowercase();
+        let ver_candidate = low
+            .trim_start_matches('v')
+            .trim_end_matches(|c: char| c.is_ascii_alphabetic());
+        let is_version_tok = ver_candidate.contains('.')
+            && ver_candidate.chars().next().is_some_and(|c| c.is_ascii_digit())
+            && ver_candidate
+                .chars()
+                .all(|c| c.is_ascii_digit() || c == '.');
+        if is_version_tok {
+            continue;
+        }
+        let is_noise_tok = matches!(
+            low.as_str(),
+            "x64"
+                | "x86"
+                | "win"
+                | "win32"
+                | "win64"
+                | "windows"
+                | "amd64"
+                | "arm64"
+                | "64bit"
+                | "32bit"
+                | "setup"
+                | "installer"
+                | "install"
+                | "desktop"
+                | "portable"
+                | "unsigned"
+                | "signed"
+                | "免安装版"
+                | "绿色版"
+                | "官方版"
+                | "安装包"
+        );
+        if is_noise_tok {
+            continue;
+        }
+        for ch in low.chars() {
+            if ch.is_alphanumeric() {
+                kept.push(ch);
+            }
+        }
+    }
+
+    if kept.is_empty() {
+        raw.trim().to_lowercase()
+    } else {
+        kept
+    }
+}
+
+fn strip_trailing_inline_version(tok: &str) -> &str {
+    // 从左往右找最后一个 `v?\d+\.\d+...` 尾部版本段并截断
+    let bytes = tok.as_bytes();
+    for (idx, _) in tok.char_indices() {
+        let rest = &tok[idx..];
+        let after_v = rest.strip_prefix(['v', 'V']).unwrap_or(rest);
+        let ver_body = after_v.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+        let is_ver = ver_body.contains('.')
+            && ver_body.chars().next().is_some_and(|c| c.is_ascii_digit())
+            && ver_body.chars().all(|c| c.is_ascii_digit() || c == '.');
+        if is_ver {
+            // 避免把纯数字前缀切空时漏掉前面已有内容；若在开头则整个 token 都是版本号
+            if idx == 0 || !bytes[idx - 1].is_ascii_digit() {
+                return tok[..idx].trim_end_matches(['.', '-', '_']);
+            }
+        }
+    }
+    tok
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1269,5 +1385,36 @@ mod tests {
         let msg_desk = evaluate_uac_identity_mismatch("AdminUser", None, Some(&alice_desk));
         assert!(msg_desk.is_some());
         assert!(evaluate_uac_identity_mismatch("AdminUser", None, Some(&public_desk)).is_none());
+    }
+
+    #[test]
+    fn test_canonical_dedup_key_merges_duplicates_and_preserves_variants() {
+        // Antigravity 三个变体应归为同一个软件
+        assert_eq!(canonical_dedup_key("Antigravity-v2.43.1"), "antigravity");
+        assert_eq!(canonical_dedup_key("Antigravity-x64 (1)-v2.35.2"), "antigravity");
+        assert_eq!(canonical_dedup_key("Antigravity-x64-v2.35.2"), "antigravity");
+
+        // DevEco Studio 原安装包与桌面快捷方式归为同一个软件
+        assert_eq!(canonical_dedup_key("DevEco Studio"), "devecostudio");
+        assert_eq!(canonical_dedup_key("devecostudio-windows-26.0.0.851"), "devecostudio");
+
+        // geek 三个变体归为同一个软件
+        assert_eq!(canonical_dedup_key("geek-v1.4.7.142"), "geek");
+        assert_eq!(canonical_dedup_key("geek-v1.6.1.201"), "geek");
+        assert_eq!(canonical_dedup_key("geek_1.4.7.142"), "geek");
+
+        // v2rayN exe 与 zip 归为同一个软件
+        assert_eq!(canonical_dedup_key("v2rayN-Desktop-Setup-x64-7.24.1"), "v2rayn");
+
+        // 中文与贴尾版本号
+        assert_eq!(canonical_dedup_key("VMware17.6(64bit)"), "vmware");
+        assert_eq!(canonical_dedup_key("导航栏1.0.0"), "导航栏");
+        assert_eq!(canonical_dedup_key("花花与玛丽亚桌宠-0.1.12-x64-免安装版"), "花花与玛丽亚桌宠");
+
+        // 不同产品变体线不得误合并
+        assert_ne!(
+            canonical_dedup_key("Microsoft Edge"),
+            canonical_dedup_key("Microsoft Edge Dev")
+        );
     }
 }

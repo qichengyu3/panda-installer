@@ -455,7 +455,10 @@ where
         }
     }
 
-    on_progress(0.98, "正在整理扫描结果...".to_string());
+    on_progress(0.98, "正在去重与整理扫描结果...".to_string());
+
+    // 同名软件自动去重：每个软件仅保留 1 条（官方原安装包优先于快捷方式；同类重复项保留最后修改/添加时间最新的那一个）
+    let mut results = deduplicate_desktop_candidates(results);
 
     // 排序：原安装包优先，再按名称排
     results.sort_by(|a, b| {
@@ -467,6 +470,37 @@ where
 
     on_progress(1.0, "桌面扫描完成".to_string());
     results
+}
+
+/// 桌面提取候选列表自动去重：
+/// 同一个软件只加载 1 条——原安装包（PKG）优先于快捷方式（LNK）；同为原安装包时保留最后修改/添加时间最新的那一个。
+fn deduplicate_desktop_candidates(candidates: Vec<DesktopCandidate>) -> Vec<DesktopCandidate> {
+    let mut best: HashMap<String, (bool, std::time::SystemTime, DesktopCandidate)> = HashMap::new();
+    for cand in candidates {
+        let key = crate::model::canonical_dedup_key(&cand.name);
+        let is_pkg = cand.kind.is_direct_installer();
+        let mtime = fs::metadata(&cand.source_path)
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        match best.get(&key) {
+            None => {
+                best.insert(key, (is_pkg, mtime, cand));
+            }
+            Some((prev_pkg, prev_mtime, _)) => {
+                let replace = if is_pkg != *prev_pkg {
+                    // 官方原安装包始终优先于桌面快捷方式目录
+                    is_pkg
+                } else {
+                    // 同类重复项保留最后添加/修改的那一个
+                    mtime > *prev_mtime
+                };
+                if replace {
+                    best.insert(key, (is_pkg, mtime, cand));
+                }
+            }
+        }
+    }
+    best.into_values().map(|(_, _, c)| c).collect()
 }
 
 /// 启动后台多线程提取队列（默认 3 线程并行复制/移动安装包或打包 .zip 放入 packages/）
