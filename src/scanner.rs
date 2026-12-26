@@ -1,6 +1,6 @@
 use crate::model::{
-    append_version_to_stem, extract_version_from_name, normalize_version_str, AppItem,
-    InstallStatus, InstallerKind, SavedAppEntry, SavedConfig,
+    append_version_to_stem, compute_install_relation, extract_version_from_name,
+    normalize_version_str, AppItem, InstallStatus, InstallerKind, SavedAppEntry, SavedConfig,
 };
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
@@ -85,19 +85,28 @@ pub fn scan_packages_dir(packages_dir: &Path, saved: &SavedConfig, install_dir: 
         saved_map.insert(entry.rel_path.clone(), entry);
     }
 
-    let installed_names = collect_installed_app_keywords(install_dir);
+    let installed_index = collect_installed_index(install_dir);
 
     let ctx = ScanContext {
         root: packages_dir,
         saved_map: &saved_map,
         install_dir,
-        installed_keywords: &installed_names,
+        installed_index: &installed_index,
     };
     let mut items = Vec::new();
     collect_dir(&ctx, packages_dir, "默认", &mut items, 0);
 
     // 为文件名里尚未带版本号的软件包补充检测 PE 版本元数据（一次性批量查询，毫秒级）
     enrich_package_versions(&mut items, install_dir);
+
+    // 结合补全后的安装包版本号与本机版本号，统一计算四态安装关系
+    for item in &mut items {
+        item.install_relation = compute_install_relation(
+            item.installed_locally,
+            item.version.as_deref(),
+            item.installed_version.as_deref(),
+        );
+    }
 
     // 按分类 + 名称排序
     items.sort_by(|a, b| {
@@ -255,7 +264,7 @@ struct ScanContext<'a> {
     root: &'a Path,
     saved_map: &'a HashMap<String, &'a SavedAppEntry>,
     install_dir: &'a str,
-    installed_keywords: &'a [String],
+    installed_index: &'a InstalledIndex,
 }
 
 fn collect_dir(
@@ -321,13 +330,33 @@ fn collect_dir(
             (default_name, kind.default_silent_args().to_string(), None)
         };
 
-        let installed_locally =
-            is_app_installed_locally(&name, ctx.install_dir, ctx.installed_keywords);
+        let pe_meta = if ext_lower == "exe" {
+            #[cfg(target_os = "windows")]
+            {
+                win32_native::get_pe_metadata(&path)
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                PeMetadata::default()
+            }
+        } else {
+            PeMetadata::default()
+        };
+
+        let detect = detect_local_installation(&name, &pe_meta, ctx.install_dir, ctx.installed_index);
+        let installed_locally = detect.installed;
         // 新扫描到的软件：如果本机已经装过，默认取消勾选防止重复装
         let selected = saved_selected.unwrap_or(!installed_locally);
 
         let version = extract_version_from_name(&name)
-            .or_else(|| extract_version_from_name(&rel_path));
+            .or_else(|| extract_version_from_name(&rel_path))
+            .or(pe_meta.version);
+
+        let install_relation = compute_install_relation(
+            installed_locally,
+            version.as_deref(),
+            detect.version.as_deref(),
+        );
 
         out.push(AppItem {
             rel_path,
@@ -339,31 +368,99 @@ fn collect_dir(
             size_bytes,
             silent_args,
             installed_locally,
+            installed_version: detect.version,
+            installed_source: detect.source,
+            install_relation,
             selected,
             status: InstallStatus::Pending,
         });
     }
 }
 
-/// 收集本机已安装软件关键字（目标安装目录子文件夹 + 桌面快捷方式名 + Windows 卸载注册表 DisplayName）
-fn collect_installed_app_keywords(install_dir: &str) -> Vec<String> {
-    let mut set: HashSet<String> = HashSet::new();
+#[derive(Debug, Default, Clone)]
+struct PeMetadata {
+    version: Option<String>,
+    product_name: Option<String>,
+    original_filename: Option<String>,
+    file_description: Option<String>,
+}
 
-    // 1. 目标安装目录中已存在的子目录
+#[derive(Debug, Clone)]
+struct InstalledRecord {
+    display_name: String,
+    display_name_lower: String,
+    display_version: Option<String>,
+    install_location_lower: Option<String>,
+    source_kind: &'static str,
+}
+
+#[derive(Debug, Default)]
+struct InstalledIndex {
+    records: Vec<InstalledRecord>,
+    app_paths: HashSet<String>,
+}
+
+struct LocalDetectResult {
+    installed: bool,
+    version: Option<String>,
+    source: Option<String>,
+}
+
+/// 系统级收集本机已安装软件多维索引：
+/// 1) Windows 卸载注册表 (DisplayName + DisplayVersion + InstallLocation)
+/// 2) Windows App Paths 注册表 (系统级可执行程序名)
+/// 3) 目标安装目录子文件夹 + 内部主 EXE 版本号
+/// 4) 用户桌面与公共桌面快捷方式
+fn collect_installed_index(install_dir: &str) -> InstalledIndex {
+    let mut index = InstalledIndex::default();
+
+    // 1. 原生 Win32 注册表枚举 Uninstall 结构化记录 + App Paths（~3ms）
+    #[cfg(target_os = "windows")]
+    {
+        win32_native::collect_uninstall_records(&mut index.records);
+        win32_native::collect_app_paths(&mut index.app_paths);
+    }
+
+    // 2. 目标安装目录中已存在的子目录
     let target_root = Path::new(install_dir.trim());
     if target_root.is_dir() {
         if let Ok(rd) = fs::read_dir(target_root) {
             for e in rd.flatten() {
                 if e.path().is_dir() {
                     if let Some(n) = e.file_name().to_str() {
-                        set.insert(n.to_lowercase());
+                        let non_empty = fs::read_dir(e.path())
+                            .ok()
+                            .and_then(|mut it| it.next())
+                            .is_some();
+                        if non_empty {
+                            let ver = extract_version_from_name(n).or_else(|| {
+                                #[cfg(target_os = "windows")]
+                                {
+                                    find_shallow_exe(&e.path())
+                                        .and_then(|p| win32_native::get_file_version(&p))
+                                }
+                                #[cfg(not(target_os = "windows"))]
+                                {
+                                    None
+                                }
+                            });
+                            index.records.push(InstalledRecord {
+                                display_name: n.to_string(),
+                                display_name_lower: n.to_lowercase(),
+                                display_version: ver,
+                                install_location_lower: Some(
+                                    e.path().display().to_string().to_lowercase(),
+                                ),
+                                source_kind: "安装目录",
+                            });
+                        }
                     }
                 }
             }
         }
     }
 
-    // 2. 用户桌面与公共桌面的快捷方式名称（通过 SHGetKnownFolderPath 自动兼容 OneDrive 重定向桌面）
+    // 3. 用户桌面与公共桌面的快捷方式名称
     let mut desktop_dirs = Vec::new();
     #[cfg(target_os = "windows")]
     {
@@ -392,23 +489,25 @@ fn collect_installed_app_keywords(install_dir: &str) -> Vec<String> {
                     .unwrap_or(false)
                 {
                     if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
-                        set.insert(stem.to_lowercase());
+                        index.records.push(InstalledRecord {
+                            display_name: stem.to_string(),
+                            display_name_lower: stem.to_lowercase(),
+                            display_version: extract_version_from_name(stem),
+                            install_location_lower: None,
+                            source_kind: "桌面快捷方式",
+                        });
                     }
                 }
             }
         }
     }
 
-    // 3. 原生 Win32 注册表枚举 Uninstall DisplayName（~2ms，无 PowerShell 冷启动）
-    #[cfg(target_os = "windows")]
-    win32_native::collect_uninstall_display_names(&mut set);
-
-    set.into_iter().collect()
+    index
 }
 
 #[cfg(target_os = "windows")]
 mod win32_native {
-    use super::normalize_version_str;
+    use super::{normalize_version_str, InstalledRecord, PeMetadata};
     use std::collections::HashSet;
     use std::ffi::c_void;
     use std::path::Path;
@@ -487,7 +586,40 @@ mod win32_native {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    pub fn collect_uninstall_display_names(out: &mut HashSet<String>) {
+    fn read_reg_sz(hkey: *mut c_void, val_name: &[u16], data_buf: &mut [u8]) -> Option<String> {
+        let mut reg_type = 0u32;
+        let mut byte_len = data_buf.len() as u32;
+        let q = unsafe {
+            RegQueryValueExW(
+                hkey,
+                val_name.as_ptr(),
+                std::ptr::null_mut(),
+                &mut reg_type,
+                data_buf.as_mut_ptr(),
+                &mut byte_len,
+            )
+        };
+        if q == 0 && (reg_type == REG_SZ || reg_type == REG_EXPAND_SZ) && byte_len >= 2 {
+            let valid_bytes = (byte_len as usize).min(data_buf.len()) & !1usize;
+            if let Some(raw_slice) = data_buf.get(..valid_bytes) {
+                let wide: Vec<u16> = raw_slice
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| u16::from_le_bytes(*c))
+                    .take_while(|&ch| ch != 0)
+                    .collect();
+                let s = String::from_utf16_lossy(&wide);
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+        None
+    }
+
+    pub fn collect_uninstall_records(out: &mut Vec<InstalledRecord>) {
         let roots = [
             (
                 HKEY_LOCAL_MACHINE as *mut c_void,
@@ -503,7 +635,9 @@ mod win32_native {
             ),
         ];
 
-        let val_name = to_wide("DisplayName");
+        let val_display_name = to_wide("DisplayName");
+        let val_display_ver = to_wide("DisplayVersion");
+        let val_install_loc = to_wide("InstallLocation");
         let mut sub_buf = vec![0u16; 260];
         let mut data_buf = vec![0u8; 512];
 
@@ -536,35 +670,21 @@ mod win32_native {
 
                 let mut child: *mut c_void = std::ptr::null_mut();
                 if unsafe { RegOpenKeyExW(hkey, sub_buf.as_ptr(), 0, KEY_READ, &mut child) } == 0 {
-                    let mut reg_type = 0u32;
-                    let mut byte_len = data_buf.len() as u32;
-                    let q = unsafe {
-                        RegQueryValueExW(
-                            child,
-                            val_name.as_ptr(),
-                            std::ptr::null_mut(),
-                            &mut reg_type,
-                            data_buf.as_mut_ptr(),
-                            &mut byte_len,
-                        )
-                    };
-                    if q == 0 && (reg_type == REG_SZ || reg_type == REG_EXPAND_SZ) && byte_len >= 2
+                    if let Some(display_name) =
+                        read_reg_sz(child, &val_display_name, &mut data_buf)
                     {
-                        let valid_bytes = (byte_len as usize).min(data_buf.len()) & !1usize;
-                        if let Some(raw_slice) = data_buf.get(..valid_bytes) {
-                            let wide: Vec<u16> = raw_slice
-                                .as_chunks::<2>()
-                                .0
-                                .iter()
-                                .map(|c| u16::from_le_bytes(*c))
-                                .take_while(|&ch| ch != 0)
-                                .collect();
-                            let s = String::from_utf16_lossy(&wide);
-                            let trimmed = s.trim();
-                            if !trimmed.is_empty() {
-                                out.insert(trimmed.to_lowercase());
-                            }
-                        }
+                        let display_version = read_reg_sz(child, &val_display_ver, &mut data_buf)
+                            .and_then(|v| normalize_version_str(&v));
+                        let install_location_lower =
+                            read_reg_sz(child, &val_install_loc, &mut data_buf)
+                                .map(|p| p.to_lowercase());
+                        out.push(InstalledRecord {
+                            display_name_lower: display_name.to_lowercase(),
+                            display_name,
+                            display_version,
+                            install_location_lower,
+                            source_kind: "系统注册表",
+                        });
                     }
                     unsafe { RegCloseKey(child) };
                 }
@@ -574,73 +694,306 @@ mod win32_native {
         }
     }
 
-    pub fn get_file_version(path: &Path) -> Option<String> {
+    pub fn collect_app_paths(out: &mut HashSet<String>) {
+        let roots = [
+            (
+                HKEY_LOCAL_MACHINE as *mut c_void,
+                r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths",
+            ),
+            (
+                HKEY_CURRENT_USER as *mut c_void,
+                r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths",
+            ),
+        ];
+        let mut sub_buf = vec![0u16; 260];
+        for (root, subkey) in roots {
+            let sub_w = to_wide(subkey);
+            let mut hkey: *mut c_void = std::ptr::null_mut();
+            if unsafe { RegOpenKeyExW(root, sub_w.as_ptr(), 0, KEY_READ, &mut hkey) } != 0 {
+                continue;
+            }
+            let mut idx = 0u32;
+            loop {
+                let mut name_len = sub_buf.len() as u32;
+                let res = unsafe {
+                    RegEnumKeyExW(
+                        hkey,
+                        idx,
+                        sub_buf.as_mut_ptr(),
+                        &mut name_len,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                    )
+                };
+                if res != 0 {
+                    break;
+                }
+                idx += 1;
+                let raw = String::from_utf16_lossy(&sub_buf[..name_len as usize]).to_lowercase();
+                if let Some(stem) = raw.strip_suffix(".exe") {
+                    if stem.len() >= 3 {
+                        out.insert(stem.to_string());
+                    }
+                }
+            }
+            unsafe { RegCloseKey(hkey) };
+        }
+    }
+
+    fn query_string_info(buf: &[u8], lang_cp: &str, key: &str) -> Option<String> {
+        let sub = to_wide(&format!("\\StringFileInfo\\{}\\{}", lang_cp, key));
+        let mut ptr: *mut c_void = std::ptr::null_mut();
+        let mut len = 0u32;
+        if unsafe { VerQueryValueW(buf.as_ptr() as *const c_void, sub.as_ptr(), &mut ptr, &mut len) }
+            != 0
+            && !ptr.is_null()
+            && len > 1
+        {
+            let slice = unsafe { std::slice::from_raw_parts(ptr as *const u16, len as usize) };
+            let trimmed: Vec<u16> = slice.iter().copied().take_while(|&c| c != 0).collect();
+            let s = String::from_utf16_lossy(&trimmed).trim().to_string();
+            if !s.is_empty() {
+                return Some(s);
+            }
+        }
+        None
+    }
+
+    pub fn get_pe_metadata(path: &Path) -> PeMetadata {
+        let mut meta = PeMetadata::default();
         let wide = to_wide(&path.display().to_string());
         let mut handle = 0u32;
         let size = unsafe { GetFileVersionInfoSizeW(wide.as_ptr(), &mut handle) };
         if size == 0 {
-            return None;
+            return meta;
         }
         let mut buf = vec![0u8; size as usize];
         if unsafe {
             GetFileVersionInfoW(wide.as_ptr(), handle, size, buf.as_mut_ptr() as *mut c_void)
         } == 0
         {
-            return None;
+            return meta;
         }
 
+        // 1. VS_FIXEDFILEINFO 版本号
         let root = to_wide("\\");
         let mut ptr: *mut c_void = std::ptr::null_mut();
         let mut len = 0u32;
         if unsafe { VerQueryValueW(buf.as_ptr() as *const c_void, root.as_ptr(), &mut ptr, &mut len) }
-            == 0
-            || ptr.is_null()
-            || (len as usize) < std::mem::size_of::<VsFixedFileInfo>()
+            != 0
+            && !ptr.is_null()
+            && (len as usize) >= std::mem::size_of::<VsFixedFileInfo>()
         {
-            return None;
+            let info = unsafe { &*(ptr as *const VsFixedFileInfo) };
+            let prod_str = format!(
+                "{}.{}.{}.{}",
+                info.dw_product_version_ms >> 16,
+                info.dw_product_version_ms & 0xFFFF,
+                info.dw_product_version_ls >> 16,
+                info.dw_product_version_ls & 0xFFFF
+            );
+            let file_str = format!(
+                "{}.{}.{}.{}",
+                info.dw_file_version_ms >> 16,
+                info.dw_file_version_ms & 0xFFFF,
+                info.dw_file_version_ls >> 16,
+                info.dw_file_version_ls & 0xFFFF
+            );
+            meta.version =
+                normalize_version_str(&prod_str).or_else(|| normalize_version_str(&file_str));
         }
 
-        let info = unsafe { &*(ptr as *const VsFixedFileInfo) };
-        let prod_str = format!(
-            "{}.{}.{}.{}",
-            info.dw_product_version_ms >> 16,
-            info.dw_product_version_ms & 0xFFFF,
-            info.dw_product_version_ls >> 16,
-            info.dw_product_version_ls & 0xFFFF
-        );
-        let file_str = format!(
-            "{}.{}.{}.{}",
-            info.dw_file_version_ms >> 16,
-            info.dw_file_version_ms & 0xFFFF,
-            info.dw_file_version_ls >> 16,
-            info.dw_file_version_ls & 0xFFFF
-        );
-        normalize_version_str(&prod_str).or_else(|| normalize_version_str(&file_str))
+        // 2. VarFileInfo\Translation 获取真实语言代码页，再读取 ProductName / OriginalFilename / FileDescription
+        let mut lang_cps: Vec<String> = Vec::new();
+        let trans_q = to_wide("\\VarFileInfo\\Translation");
+        let mut tptr: *mut c_void = std::ptr::null_mut();
+        let mut tlen = 0u32;
+        if unsafe {
+            VerQueryValueW(
+                buf.as_ptr() as *const c_void,
+                trans_q.as_ptr(),
+                &mut tptr,
+                &mut tlen,
+            )
+        } != 0
+            && !tptr.is_null()
+            && tlen >= 4
+        {
+            let pair = unsafe { std::slice::from_raw_parts(tptr as *const u16, 2) };
+            lang_cps.push(format!("{:04x}{:04x}", pair[0], pair[1]));
+        }
+        for fallback in ["080404b0", "040904b0", "040904e4"] {
+            if !lang_cps.iter().any(|x| x.eq_ignore_ascii_case(fallback)) {
+                lang_cps.push(fallback.to_string());
+            }
+        }
+
+        for lc in &lang_cps {
+            if meta.product_name.is_none() {
+                meta.product_name = query_string_info(&buf, lc, "ProductName");
+            }
+            if meta.original_filename.is_none() {
+                meta.original_filename = query_string_info(&buf, lc, "OriginalFilename");
+            }
+            if meta.file_description.is_none() {
+                meta.file_description = query_string_info(&buf, lc, "FileDescription");
+            }
+            if meta.product_name.is_some()
+                && meta.original_filename.is_some()
+                && meta.file_description.is_some()
+            {
+                break;
+            }
+        }
+        meta
+    }
+
+    pub fn get_file_version(path: &Path) -> Option<String> {
+        get_pe_metadata(path).version
     }
 }
 
-fn is_app_installed_locally(app_name: &str, install_dir: &str, keywords: &[String]) -> bool {
+fn is_generic_pe_token(tok: &str) -> bool {
+    matches!(
+        tok,
+        "setup"
+            | "installer"
+            | "install"
+            | "update"
+            | "updater"
+            | "launcher"
+            | "client"
+            | "app"
+            | "application"
+            | "program"
+            | "windows"
+            | "microsoft"
+            | "electron"
+    )
+}
+
+fn token_matches_record(tok: &str, rec: &InstalledRecord) -> bool {
+    let kw = &rec.display_name_lower;
+    if kw == tok
+        || kw.starts_with(&format!("{} ", tok))
+        || kw.starts_with(&format!("{}-", tok))
+        || kw.starts_with(&format!("{}_", tok))
+        || (tok.chars().count() >= 4 && kw.contains(tok))
+    {
+        return true;
+    }
+    if let Some(ref loc) = rec.install_location_lower {
+        if tok.chars().count() >= 4 && loc.contains(tok) {
+            return true;
+        }
+    }
+    false
+}
+
+fn detect_local_installation(
+    app_name: &str,
+    pe_meta: &PeMetadata,
+    install_dir: &str,
+    index: &InstalledIndex,
+) -> LocalDetectResult {
+    // 1. 优先精确检查目标安装目录下是否已存在同名非空文件夹
     let target_dir = Path::new(install_dir.trim()).join(app_name);
     if target_dir.is_dir() {
         if let Ok(mut rd) = fs::read_dir(&target_dir) {
             if rd.next().is_some() {
-                return true;
+                let ver = extract_version_from_name(app_name).or_else(|| {
+                    #[cfg(target_os = "windows")]
+                    {
+                        find_shallow_exe(&target_dir)
+                            .and_then(|p| win32_native::get_file_version(&p))
+                    }
+                    #[cfg(not(target_os = "windows"))]
+                    {
+                        None
+                    }
+                });
+                return LocalDetectResult {
+                    installed: true,
+                    version: ver,
+                    source: Some(format!("安装目录已存在: {}", target_dir.display())),
+                };
             }
         }
     }
 
-    let core = extract_core_app_token(app_name);
-    if core.chars().count() < 3 {
-        return false;
+    // 2. 收集多维候选识别词（文件名核心词 + PE ProductName + PE OriginalFilename + PE FileDescription）
+    let mut tokens: Vec<String> = Vec::new();
+    let push_tok = |list: &mut Vec<String>, raw: &str| {
+        let tok = extract_core_app_token(raw);
+        if tok.chars().count() >= 3 && !is_generic_pe_token(&tok) && !list.contains(&tok) {
+            list.push(tok);
+        }
+    };
+
+    push_tok(&mut tokens, app_name);
+    if let Some(ref pn) = pe_meta.product_name {
+        push_tok(&mut tokens, pn);
+    }
+    if let Some(ref orig) = pe_meta.original_filename {
+        let stem = orig.strip_suffix(".exe").or_else(|| orig.strip_suffix(".EXE")).unwrap_or(orig);
+        push_tok(&mut tokens, stem);
+    }
+    if let Some(ref desc) = pe_meta.file_description {
+        push_tok(&mut tokens, desc);
     }
 
-    keywords.iter().any(|kw| {
-        kw == &core
-            || kw.starts_with(&format!("{} ", core))
-            || kw.starts_with(&format!("{}-", core))
-            || kw.starts_with(&format!("{}_", core))
-            || (core.chars().count() >= 4 && kw.contains(&core))
-    })
+    // 3. 在结构化系统记录中匹配（优先命中带版本号的“系统注册表”记录）
+    let mut best: Option<&InstalledRecord> = None;
+    for tok in &tokens {
+        for rec in &index.records {
+            if token_matches_record(tok, rec) {
+                let better = match best {
+                    None => true,
+                    Some(prev) => {
+                        let prev_score = (prev.source_kind == "系统注册表") as u8 * 2
+                            + prev.display_version.is_some() as u8;
+                        let cur_score = (rec.source_kind == "系统注册表") as u8 * 2
+                            + rec.display_version.is_some() as u8;
+                        cur_score > prev_score
+                    }
+                };
+                if better {
+                    best = Some(rec);
+                }
+            }
+        }
+    }
+
+    if let Some(rec) = best {
+        let src = match &rec.display_version {
+            Some(v) => format!("{}: {} (v{})", rec.source_kind, rec.display_name, v),
+            None => format!("{}: {}", rec.source_kind, rec.display_name),
+        };
+        return LocalDetectResult {
+            installed: true,
+            version: rec.display_version.clone(),
+            source: Some(src),
+        };
+    }
+
+    // 4. 系统 App Paths 精确程序名匹配
+    for tok in &tokens {
+        if index.app_paths.contains(tok) {
+            return LocalDetectResult {
+                installed: true,
+                version: None,
+                source: Some(format!("系统 App Paths: {}.exe", tok)),
+            };
+        }
+    }
+
+    LocalDetectResult {
+        installed: false,
+        version: None,
+        source: None,
+    }
 }
 
 /// 从安装包名提取核心软件名（如 "winrarcn-1.5.2sc" -> "winrar", "BT-Xterm-Setup-0.2.3-x64" -> "bt-xterm"）

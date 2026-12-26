@@ -25,10 +25,10 @@ fn main() {
     }
 }
 
-/// 启动前 2ms 探测本机是否存在可用 wgpu 适配器（含 DX12 硬件、Vulkan 及系统内置 DX12 WARP 软渲染）；
-/// 若极端老旧系统无任何 wgpu 适配器，则自动切换 OpenGL (glow) 渲染器。
+/// 启动前快速探测本机是否存在可用 DX12/Vulkan wgpu 适配器（含系统内置 DX12 WARP 软渲染）；
+/// 跳过缓慢的 ANGLE/GL 枚举，显著加快冷启动与退出释放速度。
 fn has_usable_wgpu_adapter(force_warp: bool) -> bool {
-    let backends = wgpu::Backends::DX12 | wgpu::Backends::VULKAN | wgpu::Backends::GL;
+    let backends = wgpu::Backends::DX12 | wgpu::Backends::VULKAN;
     let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
         backends,
         flags: wgpu::InstanceFlags::empty(),
@@ -86,7 +86,7 @@ fn run_app() -> eframe::Result<()> {
 
     let wgpu_setup = egui_wgpu::WgpuSetup::CreateNew(egui_wgpu::WgpuSetupCreateNew {
         instance_descriptor: wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::DX12 | wgpu::Backends::VULKAN | wgpu::Backends::GL,
+            backends: wgpu::Backends::DX12 | wgpu::Backends::VULKAN,
             flags: wgpu::InstanceFlags::empty(),
             backend_options: wgpu::BackendOptions {
                 dx12: wgpu::Dx12BackendOptions {

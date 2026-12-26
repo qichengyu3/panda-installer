@@ -887,6 +887,63 @@ fn wait_child(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// 商用级防覆盖准备：若目标目录已存在且非空，先原子重命名为 `.bak_时间戳` 备份目录；
+/// 若目录正被进程占用无法重命名，则直接拒绝覆盖以保护用户原有数据。
+pub(crate) fn prepare_safe_zip_target(target_dir: &Path) -> Result<Option<PathBuf>, String> {
+    let mut backup_dir: Option<PathBuf> = None;
+    if target_dir.exists() {
+        let non_empty = fs::read_dir(target_dir)
+            .ok()
+            .and_then(|mut rd| rd.next())
+            .is_some();
+        if non_empty {
+            let parent = target_dir.parent().unwrap_or_else(|| Path::new("."));
+            let base = target_dir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("app");
+            let stamp = Local::now().format("%Y%m%d_%H%M%S");
+            let mut candidate = parent.join(format!("{}.bak_{}", base, stamp));
+            let mut seq = 1u32;
+            while candidate.exists() {
+                candidate = parent.join(format!("{}.bak_{}_{}", base, stamp, seq));
+                seq += 1;
+            }
+            fs::rename(target_dir, &candidate).map_err(|e| {
+                format!(
+                    "目标目录已存在且无法自动备份（可能程序正在运行中），已中止以保护原有数据不被覆盖: {}",
+                    explain_io_error(&e)
+                )
+            })?;
+            backup_dir = Some(candidate);
+        }
+    }
+
+    if let Err(e) = fs::create_dir_all(target_dir) {
+        if let Some(ref bak) = backup_dir {
+            let _ = fs::rename(bak, target_dir);
+        }
+        return Err(format!(
+            "无法创建解压目录 {}: {}",
+            target_dir.display(),
+            explain_io_error(&e)
+        ));
+    }
+
+    Ok(backup_dir)
+}
+
+/// 若解压失败/取消，删除残缺新目录并将备份目录完整回滚恢复原位
+pub(crate) fn rollback_zip_target(target_dir: &Path, backup_dir: Option<&Path>) {
+    let _ = fs::remove_dir_all(target_dir);
+    if let Some(bak) = backup_dir {
+        if bak.exists() {
+            let _ = fs::rename(bak, target_dir);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn install_zip(
     item: &AppItem,
     portable_dir: &str,
@@ -900,19 +957,26 @@ fn install_zip(
 ) -> InstallOutcome {
     let safe_folder = sanitize_filename(&item.name);
     let target_dir = PathBuf::from(portable_dir).join(&safe_folder);
-    let target_existed_before = target_dir.exists();
-    if let Err(e) = fs::create_dir_all(&target_dir) {
-        return InstallOutcome::Failed(format!(
-            "无法创建解压目录 {}: {}",
-            target_dir.display(),
-            explain_io_error(&e)
-        ));
+    let backup_dir = match prepare_safe_zip_target(&target_dir) {
+        Ok(b) => b,
+        Err(msg) => return InstallOutcome::Failed(msg),
+    };
+
+    if let Some(ref bak) = backup_dir {
+        log_shared(
+            tx,
+            log_path,
+            shared,
+            format!(
+                "[{}] 防覆盖保护：原目录已自动备份至 {}",
+                item.name,
+                bak.display()
+            ),
+        );
     }
 
     let cleanup_if_fresh = |dir: &Path| {
-        if !target_existed_before {
-            let _ = fs::remove_dir_all(dir);
-        }
+        rollback_zip_target(dir, backup_dir.as_deref());
     };
 
     log_shared(
@@ -1573,6 +1637,7 @@ fn log_shared(
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
 
@@ -1614,5 +1679,88 @@ mod tests {
     #[test]
     fn test_sanitize_ps_single_quoted() {
         assert_eq!(sanitize_ps_single_quoted("a'b\nc\rd\0"), "a''bcd");
+    }
+
+    #[test]
+    fn test_prepare_safe_zip_target_backs_up_and_rollbacks() {
+        let root = std::env::temp_dir().join("panda-safe-zip-backup-test");
+        let _ = fs::remove_dir_all(&root);
+        let target = root.join("MyApp");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("user_data.db"), b"CRITICAL_USER_DATA").unwrap();
+
+        // 1. 目标非空时必须先原子备份，再提供干净新目录
+        let bak = prepare_safe_zip_target(&target).expect("backup should succeed");
+        let bak_path = bak.expect("should produce a backup directory");
+        assert!(bak_path.exists());
+        assert_eq!(
+            fs::read(bak_path.join("user_data.db")).unwrap(),
+            b"CRITICAL_USER_DATA"
+        );
+        assert!(target.exists());
+        assert!(!target.join("user_data.db").exists());
+
+        // 2. 模拟新包解压中途写入残缺文件后失败 -> 回滚必须 100% 恢复原数据
+        fs::write(target.join("partial.tmp"), b"broken").unwrap();
+        rollback_zip_target(&target, Some(&bak_path));
+        assert!(!bak_path.exists());
+        assert!(!target.join("partial.tmp").exists());
+        assert_eq!(
+            fs::read(target.join("user_data.db")).unwrap(),
+            b"CRITICAL_USER_DATA"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_version_comparison_and_install_relation() {
+        use crate::model::{compare_version_str, compute_install_relation, InstallRelation};
+        use std::cmp::Ordering;
+
+        assert_eq!(compare_version_str("1.10.0", "1.9.8"), Ordering::Greater);
+        assert_eq!(compare_version_str("v2.3.0", "2.3"), Ordering::Equal);
+        assert_eq!(compare_version_str("0.6.10", "0.7.0"), Ordering::Less);
+
+        assert_eq!(
+            compute_install_relation(false, Some("1.0"), None),
+            InstallRelation::NotInstalled
+        );
+        assert_eq!(
+            compute_install_relation(true, Some("2.0.1"), Some("2.0.1")),
+            InstallRelation::SameVersion
+        );
+        assert_eq!(
+            compute_install_relation(true, Some("2.1.0"), Some("2.0.1")),
+            InstallRelation::CanUpgrade
+        );
+        assert_eq!(
+            compute_install_relation(true, Some("1.9.0"), Some("2.0.1")),
+            InstallRelation::DowngradeRisk
+        );
+        assert_eq!(
+            compute_install_relation(true, Some("1.9.0"), None),
+            InstallRelation::InstalledUnknownVersion
+        );
+    }
+
+    #[test]
+    fn test_real_packages_dir_system_scan() {
+        let pkg_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("packages");
+        if !pkg_dir.is_dir() {
+            return;
+        }
+        let saved = crate::model::SavedConfig::default();
+        let items = crate::scanner::scan_packages_dir(&pkg_dir, &saved, r"D:\Software");
+        assert!(!items.is_empty(), "packages 目录应能扫描到安装包");
+        for item in &items {
+            if item.installed_locally {
+                assert!(
+                    item.installed_source.is_some(),
+                    "已安装项 {} 必须记录检测依据",
+                    item.name
+                );
+            }
+        }
     }
 }

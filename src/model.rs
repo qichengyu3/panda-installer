@@ -54,6 +54,60 @@ pub enum InstallStatus {
     Skipped,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallRelation {
+    /// 本机未检测到该软件
+    NotInstalled,
+    /// 本机已安装且版本号一致
+    SameVersion,
+    /// 安装包版本高于本机版本
+    CanUpgrade,
+    /// 本机版本高于安装包版本（降级风险）
+    DowngradeRisk,
+    /// 本机已安装，但无法确定其中一方版本号
+    InstalledUnknownVersion,
+}
+
+/// 语义化版本号比对（如 "1.10.2" > "1.9.8"）
+pub fn compare_version_str(pkg_ver: &str, local_ver: &str) -> std::cmp::Ordering {
+    let parse_nums = |s: &str| -> Vec<u64> {
+        s.trim_start_matches(['v', 'V'])
+            .split(|c: char| !c.is_ascii_digit())
+            .filter(|p| !p.is_empty())
+            .filter_map(|p| p.parse::<u64>().ok())
+            .collect()
+    };
+    let a = parse_nums(pkg_ver);
+    let b = parse_nums(local_ver);
+    let max_len = a.len().max(b.len());
+    for i in 0..max_len {
+        let av = a.get(i).copied().unwrap_or(0);
+        let bv = b.get(i).copied().unwrap_or(0);
+        if av != bv {
+            return av.cmp(&bv);
+        }
+    }
+    std::cmp::Ordering::Equal
+}
+
+pub fn compute_install_relation(
+    installed_locally: bool,
+    pkg_version: Option<&str>,
+    local_version: Option<&str>,
+) -> InstallRelation {
+    if !installed_locally {
+        return InstallRelation::NotInstalled;
+    }
+    match (pkg_version, local_version) {
+        (Some(pv), Some(lv)) => match compare_version_str(pv, lv) {
+            std::cmp::Ordering::Greater => InstallRelation::CanUpgrade,
+            std::cmp::Ordering::Equal => InstallRelation::SameVersion,
+            std::cmp::Ordering::Less => InstallRelation::DowngradeRisk,
+        },
+        _ => InstallRelation::InstalledUnknownVersion,
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AppItem {
     /// 相对于 packages 根目录的路径，用作唯一键（例如 "开发/VSCodeSetup.exe"）
@@ -66,6 +120,9 @@ pub struct AppItem {
     pub size_bytes: u64,
     pub silent_args: String,
     pub installed_locally: bool,
+    pub installed_version: Option<String>,
+    pub installed_source: Option<String>,
+    pub install_relation: InstallRelation,
     pub selected: bool,
     pub status: InstallStatus,
 }
@@ -384,6 +441,7 @@ pub mod win_pos {
         ) -> i32;
         fn GetWindowThreadProcessId(hwnd: *mut c_void, lpdw_process_id: *mut u32) -> u32;
         fn IsWindowVisible(hwnd: *mut c_void) -> i32;
+        fn ShowWindow(hwnd: *mut c_void, n_cmd_show: i32) -> i32;
         fn GetWindowRect(hwnd: *mut c_void, lp_rect: *mut Rect) -> i32;
         fn IsIconic(hwnd: *mut c_void) -> i32;
         fn MonitorFromPoint(pt: Point, dw_flags: u32) -> *mut c_void;
@@ -655,6 +713,16 @@ pub mod win_pos {
                 );
             }
             true
+        }
+    }
+
+    /// 立即隐藏窗口（用于点击关闭按钮时 0ms 瞬时消失，避免等待 wgpu DX12 销毁造成的卡顿感）
+    pub fn hide_window(hwnd_val: isize) {
+        let hwnd = hwnd_val as *mut c_void;
+        if !hwnd.is_null() {
+            unsafe {
+                let _ = ShowWindow(hwnd, 0); // SW_HIDE = 0
+            }
         }
     }
 
