@@ -4,6 +4,14 @@
 
 ---
 
+## v1.0.5（桌面提取体验精修与误报修复）
+
+- **快捷选择精简为「全部选择 / 未提取 / 全部不选」（`src/ui/extract_modal.rs`）**：点「全部选择」全选当前可见全部项目、点「未提取」精准勾选 `packages/` 中尚不存在的全部项目，不再自作主张漏选任何条目。
+- **修复「目录超过 1.2 GB」误报（`src/desktop.rs`）**：仅在真实扫描体积 ≥ 1.2 GB 时提示，不再因 Electron/Node 软件小文件数超过 1500 个而误报。
+- **放宽单包熔断上限至 6 GiB（`src/desktop.rs`）**：允许 DevEco Studio 等大型软件正常打包，同时依然拦截 Steam 几十 GB 游戏库。
+
+---
+
 ## v1.0.4（桌面提取全面防呆与磁盘保护）
 
 - **排除游戏库、AI 模型与平台大目录（`src/desktop.rs`）**：`should_skip_cache_dir` 新增跳过 `steamapps`、`depotcache`、`appcache`、`workshop`、`downloading`、`package`、`htmlcache`、`wegameapps`、`rail_apps`、`epic games`、`games`、`mods`、`saves`、`replays`、`recordings`、`virtual machines`、`models`、`checkpoints`、`huggingface`、`.ollama`、`.git` 等目录，彻底防止打包 Steam / 本地 AI 工具时把几十 GB 游戏或大模型权重一并打入 ZIP。
