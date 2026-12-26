@@ -353,7 +353,7 @@ pub fn start_install_queue(
                             &sh_e,
                         )
                     } else {
-                        install_exe(
+                        install_exe_with_retry(
                             &item,
                             &dir_e,
                             apply_install_dir,
@@ -430,7 +430,7 @@ pub fn start_install_queue(
                     &shared,
                 )
             } else {
-                install_exe(
+                install_exe_with_retry(
                     &run_item,
                     &install_dir,
                     apply_install_dir,
@@ -738,6 +738,154 @@ fn install_msi(
         Ok(child) => wait_child(child, &item.rel_path, my_skip_gen, skip_gen, skip_targets, stop_flag),
         Err(e) => InstallOutcome::Failed(format!("无法启动 msiexec: {}", explain_io_error(&e))),
     }
+}
+
+/// 从错误文案中解析「退出码 N」
+fn parse_exit_code(msg: &str) -> Option<i32> {
+    let key = "退出码 ";
+    let idx = msg.find(key)?;
+    let rest = &msg[idx + key.len()..];
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok()
+}
+
+/// 去掉版本号段得到干净安装目录名（Antigravity-x64-v2.35.2 -> Antigravity-x64）
+fn clean_install_name(name: &str) -> String {
+    let kept: Vec<&str> = name
+        .split('-')
+        .filter(|tok| {
+            let t = tok.trim_start_matches(['v', 'V']);
+            let is_ver = t.contains('.')
+                && t.chars().all(|c| c.is_ascii_digit() || c == '.')
+                && t.chars().next().is_some_and(|c| c.is_ascii_digit());
+            !is_ver
+        })
+        .collect();
+    let joined = kept.join("-");
+    if joined.trim().is_empty() {
+        name.to_string()
+    } else {
+        joined
+    }
+}
+
+/// EXE 安装带分级自动重试：
+/// 1) 退出码 5（拒绝访问）-> UAC 提权重试；
+/// 2) 退出码 1/2（安装脚本中止）-> 等待磁盘并发写入稍缓后，先用去版本号的干净目录名重试，
+///    仍失败再交给安装器默认目录重试一次。
+#[allow(clippy::too_many_arguments)]
+fn install_exe_with_retry(
+    item: &AppItem,
+    install_dir: &str,
+    apply_install_dir: bool,
+    my_skip_gen: u64,
+    skip_gen: &Arc<AtomicU64>,
+    skip_targets: &Arc<Mutex<HashSet<String>>>,
+    stop_flag: &Arc<AtomicBool>,
+    tx: &Sender<WorkerEvent>,
+    log_path: &Path,
+    shared: &Arc<Mutex<SharedState>>,
+) -> InstallOutcome {
+    let first = install_exe(
+        item,
+        install_dir,
+        apply_install_dir,
+        my_skip_gen,
+        skip_gen,
+        skip_targets,
+        stop_flag,
+        tx,
+        log_path,
+        shared,
+    );
+    let InstallOutcome::Failed(ref msg) = first else {
+        return first;
+    };
+    let code = parse_exit_code(msg);
+
+    if code == Some(5) {
+        log_shared(
+            tx,
+            log_path,
+            shared,
+            format!("[{}] 权限不足，正在自动以管理员身份重试...", item.name),
+        );
+        let args = build_elevated_arg_line(&item.silent_args, None, None);
+        return spawn_elevated_exe(
+            &item.full_path,
+            &args,
+            &item.rel_path,
+            my_skip_gen,
+            skip_gen,
+            skip_targets,
+            stop_flag,
+        );
+    }
+
+    if !matches!(code, Some(1) | Some(2)) || item.silent_args.trim().is_empty() {
+        return first;
+    }
+
+    let last = first;
+    if stop_flag.load(Ordering::SeqCst) {
+        return InstallOutcome::Stopped;
+    }
+    thread::sleep(Duration::from_secs(3));
+
+    if apply_install_dir {
+        let clean = clean_install_name(&item.name);
+        if clean != item.name {
+            log_shared(
+                tx,
+                log_path,
+                shared,
+                format!(
+                    "[{}] 安装脚本中止，正在以干净目录名 [{}] 自动重试一次...",
+                    item.name, clean
+                ),
+            );
+            let mut alt = item.clone();
+            alt.name = clean;
+            let retry = install_exe(
+                &alt,
+                install_dir,
+                true,
+                my_skip_gen,
+                skip_gen,
+                skip_targets,
+                stop_flag,
+                tx,
+                log_path,
+                shared,
+            );
+            if !matches!(retry, InstallOutcome::Failed(_)) {
+                return retry;
+            }
+        }
+
+        log_shared(
+            tx,
+            log_path,
+            shared,
+            format!(
+                "[{}] 仍失败，最后以安装器默认目录重试一次（不再传入 /D 目录）...",
+                item.name
+            ),
+        );
+        return install_exe(
+            item,
+            install_dir,
+            false,
+            my_skip_gen,
+            skip_gen,
+            skip_targets,
+            stop_flag,
+            tx,
+            log_path,
+            shared,
+        );
+    }
+    last
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1642,7 +1790,7 @@ fn explain_io_error(e: &std::io::Error) -> String {
 fn explain_exit_code(code: i32) -> String {
     match code {
         1 => "安装程序异常退出 (退出码 1)，可能是静默参数不兼容或目标路径不可写".to_string(),
-        2 => "用户取消安装或命令行参数无效 (退出码 2)".to_string(),
+        2 => "安装程序脚本中止 (退出码 2)：NSIS 类安装器常见原因为目标盘空间吃紧、文件写入被占用/拦截、同名软件正在运行，或目录名不被安装脑本接受".to_string(),
         5 => "权限不足或目标目录不可写 (退出码 5)".to_string(),
         112 => "目标磁盘空间不足 (退出码 112)".to_string(),
         1223 => "用户取消了 UAC 提权或安装操作 (退出码 1223)".to_string(),
@@ -1830,6 +1978,19 @@ mod tests {
         assert!(resolve_safe_marker_exe(&dir, "app.exe\n; calc.exe").is_none());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_parse_exit_code_and_clean_install_name() {
+        assert_eq!(parse_exit_code("安装程序脚本中止 (退出码 2)：xx"), Some(2));
+        assert_eq!(parse_exit_code("权限不足或目标目录不可写 (退出码 5)"), Some(5));
+        assert_eq!(parse_exit_code("无法启动安装程序"), None);
+        assert_eq!(clean_install_name("Antigravity-x64-v2.35.2"), "Antigravity-x64");
+        assert_eq!(
+            clean_install_name("BT-Xterm-Setup-0.2.3-x64"),
+            "BT-Xterm-Setup-x64"
+        );
+        assert_eq!(clean_install_name("geek"), "geek");
     }
 
     #[test]
