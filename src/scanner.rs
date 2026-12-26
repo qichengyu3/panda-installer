@@ -74,9 +74,7 @@ pub fn save_config(
             .collect(),
     };
     let text = toml::to_string_pretty(&cfg).map_err(|e| format!("序列化配置失败: {}", e))?;
-    let tmp_path = config_path.with_extension("toml.tmp");
-    fs::write(&tmp_path, text).map_err(|e| format!("写入临时配置文件失败: {}", e))?;
-    fs::rename(&tmp_path, config_path).map_err(|e| format!("替换配置文件失败: {}", e))?;
+    crate::model::atomic_write_text(config_path, &text)?;
     Ok(())
 }
 
@@ -217,7 +215,9 @@ fn enrich_package_versions(items: &mut [AppItem], install_dir: &str) {
     let versions = query_exe_versions_batch(&query_paths);
     for (idx, probe_path) in probe_map {
         if let Some(ver) = versions.get(&probe_path.display().to_string().to_lowercase()) {
-            items[idx].version = Some(ver.clone());
+            if let Some(slot) = items.get_mut(idx) {
+                slot.version = Some(ver.clone());
+            }
         }
     }
 }
@@ -550,18 +550,20 @@ mod win32_native {
                     };
                     if q == 0 && (reg_type == REG_SZ || reg_type == REG_EXPAND_SZ) && byte_len >= 2
                     {
-                        let u16_len = (byte_len as usize) / 2;
-                        let wide: Vec<u16> = data_buf[..u16_len * 2]
-                            .as_chunks::<2>()
-                            .0
-                            .iter()
-                            .map(|c| u16::from_le_bytes(*c))
-                            .take_while(|&ch| ch != 0)
-                            .collect();
-                        let s = String::from_utf16_lossy(&wide);
-                        let trimmed = s.trim();
-                        if !trimmed.is_empty() {
-                            out.insert(trimmed.to_lowercase());
+                        let valid_bytes = (byte_len as usize).min(data_buf.len()) & !1usize;
+                        if let Some(raw_slice) = data_buf.get(..valid_bytes) {
+                            let wide: Vec<u16> = raw_slice
+                                .as_chunks::<2>()
+                                .0
+                                .iter()
+                                .map(|c| u16::from_le_bytes(*c))
+                                .take_while(|&ch| ch != 0)
+                                .collect();
+                            let s = String::from_utf16_lossy(&wide);
+                            let trimmed = s.trim();
+                            if !trimmed.is_empty() {
+                                out.insert(trimmed.to_lowercase());
+                            }
                         }
                     }
                     unsafe { RegCloseKey(child) };
@@ -660,13 +662,16 @@ fn extract_core_app_token(raw: &str) -> String {
     // 截断尾部版本号（如 "-1.5.2sc" 或 "_1.4.7"）
     let chars: Vec<char> = s.chars().collect();
     for i in 2..chars.len().saturating_sub(1) {
-        if matches!(chars[i], '-' | '_' | ' ')
-            && (chars[i + 1].is_ascii_digit()
-                || (chars[i + 1] == 'v'
-                    && i + 2 < chars.len()
-                    && chars[i + 2].is_ascii_digit()))
-        {
-            s = chars[..i].iter().collect();
+        let cur = chars.get(i).copied();
+        let next = chars.get(i + 1).copied();
+        let next2 = chars.get(i + 2).copied();
+        let is_sep = matches!(cur, Some('-' | '_' | ' '));
+        let is_ver_start = next.is_some_and(|c| c.is_ascii_digit())
+            || (next == Some('v') && next2.is_some_and(|c| c.is_ascii_digit()));
+        if is_sep && is_ver_start {
+            if let Some(prefix) = chars.get(..i) {
+                s = prefix.iter().collect();
+            }
             break;
         }
     }
@@ -695,15 +700,21 @@ pub fn detect_installer_kind(path: &Path, ext_lower: &str) -> InstallerKind {
     let mut sample = Vec::with_capacity(HEAD_CAP + TAIL_CAP);
     let mut chunk = vec![0u8; HEAD_CAP];
     if let Ok(n) = file.read(&mut chunk) {
-        sample.extend_from_slice(&chunk[..n]);
+        if let Some(slice) = chunk.get(..n) {
+            sample.extend_from_slice(slice);
+        }
     }
 
     if let Ok(len) = file.metadata().map(|m| m.len()) {
         if len > HEAD_CAP as u64 {
             let tail_size = (TAIL_CAP as u64).min(len - HEAD_CAP as u64) as usize;
             if file.seek(SeekFrom::End(-(tail_size as i64))).is_ok() {
-                if let Ok(n) = file.read(&mut chunk[..tail_size]) {
-                    sample.extend_from_slice(&chunk[..n]);
+                if let Some(tail_buf) = chunk.get_mut(..tail_size) {
+                    if let Ok(n) = file.read(tail_buf) {
+                        if let Some(slice) = tail_buf.get(..n) {
+                            sample.extend_from_slice(slice);
+                        }
+                    }
                 }
             }
         }

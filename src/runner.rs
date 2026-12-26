@@ -18,6 +18,13 @@ use std::os::windows::process::CommandExt;
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// 单个 ZIP 解压安全上限（16 GiB），防范恶意伪造头部的 ZIP 炸弹耗尽磁盘
+const MAX_ZIP_EXTRACT_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+/// 单个条目相对声明大小允许的最大偏差（128 MiB），防范 header 伪报 0 字节
+const MAX_ENTRY_OVERRUN_BYTES: u64 = 128 * 1024 * 1024;
+
+static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
+
 #[derive(Debug, Clone)]
 pub enum WorkerEvent {
     ItemStatus { rel_path: String, status: InstallStatus },
@@ -43,8 +50,10 @@ struct TaskRecord {
 struct PendingZipInstaller {
     /// 原始 ZIP 任务项（用于回写 UI 状态与排查报告）
     orig_item: AppItem,
-    /// 解压出来的真实安装程序路径
+    /// 已移入独立临时暂存目录的真实安装程序路径（避免与 /DIR= 目标安装目录冲突或残留垃圾文件）
     installer_path: PathBuf,
+    /// 安装完毕后自动清理的临时暂存目录
+    stage_dir: Option<PathBuf>,
     /// 探测到的安装引擎类型
     detected_kind: InstallerKind,
 }
@@ -233,6 +242,7 @@ pub fn start_install_queue(
                         match outcome {
                             InstallOutcome::DeferredInstaller {
                                 installer_path,
+                                stage_dir,
                                 detected_kind,
                             } => {
                                 log_shared(
@@ -253,6 +263,7 @@ pub fn start_install_queue(
                                     st.pending_zip_installers.push(PendingZipInstaller {
                                         orig_item: item,
                                         installer_path,
+                                        stage_dir,
                                         detected_kind,
                                     });
                                 }
@@ -348,7 +359,11 @@ pub fn start_install_queue(
             .unwrap_or_default();
         for pending in deferred_installers {
             let orig = pending.orig_item;
+            let stage_dir = pending.stage_dir;
             if stop_flag.load(Ordering::SeqCst) {
+                if let Some(ref sd) = stage_dir {
+                    let _ = fs::remove_dir_all(sd);
+                }
                 record_outcome(&tx, &log_path, &shared, orig, InstallOutcome::Stopped);
                 continue;
             }
@@ -394,6 +409,10 @@ pub fn start_install_queue(
                     &shared,
                 )
             };
+            // 安装完成后清理临时暂存目录，不留多余安装程序副本
+            if let Some(ref sd) = stage_dir {
+                let _ = fs::remove_dir_all(sd);
+            }
             record_outcome(&tx, &log_path, &shared, orig, outcome);
         }
 
@@ -459,6 +478,7 @@ enum InstallOutcome {
     Failed(String),
     DeferredInstaller {
         installer_path: PathBuf,
+        stage_dir: Option<PathBuf>,
         detected_kind: InstallerKind,
     },
 }
@@ -627,7 +647,7 @@ fn install_msi(
     log_path: &Path,
     shared: &Arc<Mutex<SharedState>>,
 ) -> InstallOutcome {
-    let mut cmd = Command::new("msiexec");
+    let mut cmd = Command::new(crate::model::win_system_exe(r"System32\msiexec.exe"));
     cmd.arg("/i").arg(&item.full_path);
 
     let extra_args = split_args(&item.silent_args);
@@ -799,8 +819,8 @@ fn spawn_elevated_exe(
     skip_gen: &Arc<AtomicU64>,
     stop_flag: &Arc<AtomicBool>,
 ) -> InstallOutcome {
-    let safe_path = exe_path.display().to_string().replace('\'', "''");
-    let safe_args = arg_line.replace('\'', "''");
+    let safe_path = sanitize_ps_single_quoted(&exe_path.display().to_string());
+    let safe_args = sanitize_ps_single_quoted(arg_line);
     let script = if safe_args.trim().is_empty() {
         format!(
             "$p = Start-Process -FilePath '{}' -Verb RunAs -Wait -PassThru; exit $p.ExitCode",
@@ -813,8 +833,17 @@ fn spawn_elevated_exe(
         )
     };
 
-    let mut cmd = Command::new("powershell");
-    cmd.args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script]);
+    let encoded = crate::model::encode_powershell_utf16le_base64(&script);
+    let ps_exe = crate::model::win_system_exe(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let mut cmd = Command::new(ps_exe);
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-WindowStyle",
+        "Hidden",
+        "-EncodedCommand",
+        &encoded,
+    ]);
     #[cfg(target_os = "windows")]
     cmd.creation_flags(CREATE_NO_WINDOW);
 
@@ -871,6 +900,7 @@ fn install_zip(
 ) -> InstallOutcome {
     let safe_folder = sanitize_filename(&item.name);
     let target_dir = PathBuf::from(portable_dir).join(&safe_folder);
+    let target_existed_before = target_dir.exists();
     if let Err(e) = fs::create_dir_all(&target_dir) {
         return InstallOutcome::Failed(format!(
             "无法创建解压目录 {}: {}",
@@ -878,6 +908,12 @@ fn install_zip(
             explain_io_error(&e)
         ));
     }
+
+    let cleanup_if_fresh = |dir: &Path| {
+        if !target_existed_before {
+            let _ = fs::remove_dir_all(dir);
+        }
+    };
 
     log_shared(
         tx,
@@ -889,26 +925,38 @@ fn install_zip(
     let file = match File::open(&item.full_path) {
         Ok(f) => f,
         Err(e) => {
-            return InstallOutcome::Failed(format!("打开压缩包失败: {}", explain_io_error(&e)))
+            cleanup_if_fresh(&target_dir);
+            return InstallOutcome::Failed(format!("打开压缩包失败: {}", explain_io_error(&e)));
         }
     };
 
     let mut archive = match zip::ZipArchive::new(file) {
         Ok(a) => a,
-        Err(e) => return InstallOutcome::Failed(format!("ZIP 文件损坏或格式不支持: {}", e)),
+        Err(e) => {
+            cleanup_if_fresh(&target_dir);
+            return InstallOutcome::Failed(format!("ZIP 文件损坏或格式不支持: {}", e));
+        }
     };
 
-    // 精确累计 ZIP 解压后实际所需字节数，与目标盘剩余空间比对
+    // 精确累计 ZIP 解压后实际所需字节数，与目标盘剩余空间及安全上限比对
     let mut unpacked_total: u64 = 0;
     for i in 0..archive.len() {
         if let Ok(entry) = archive.by_index_raw(i) {
             unpacked_total = unpacked_total.saturating_add(entry.size());
         }
     }
+    if unpacked_total > MAX_ZIP_EXTRACT_BYTES {
+        cleanup_if_fresh(&target_dir);
+        return InstallOutcome::Failed(format!(
+            "安全拦截：ZIP 声明解压体积达 {}，超过单包安全上限 16 GB",
+            crate::model::format_bytes_human(unpacked_total)
+        ));
+    }
     #[cfg(target_os = "windows")]
     if let Some((avail, _)) = crate::model::win_pos::disk_space_for_path(&target_dir) {
         let needed = unpacked_total.saturating_add(32 * 1024 * 1024);
         if avail < needed {
+            cleanup_if_fresh(&target_dir);
             return InstallOutcome::Failed(format!(
                 "目标磁盘空间不足：解压需 {}，当前仅剩 {}，请切换安装目录或清理磁盘",
                 crate::model::format_bytes_human(unpacked_total),
@@ -920,18 +968,29 @@ fn install_zip(
     let mut exe_candidates: Vec<PathBuf> = Vec::new();
     let mut msi_candidates: Vec<PathBuf> = Vec::new();
     let mut copy_buf = vec![0u8; 512 * 1024];
+    let mut total_written: u64 = 0;
 
     for i in 0..archive.len() {
         if stop_flag.load(Ordering::SeqCst) {
+            cleanup_if_fresh(&target_dir);
             return InstallOutcome::Stopped;
         }
         if skip_gen.load(Ordering::SeqCst) != my_skip_gen {
+            cleanup_if_fresh(&target_dir);
             return InstallOutcome::Skipped;
         }
         let mut entry = match archive.by_index(i) {
             Ok(e) => e,
-            Err(e) => return InstallOutcome::Failed(format!("读取压缩项失败: {}", e)),
+            Err(e) => {
+                cleanup_if_fresh(&target_dir);
+                return InstallOutcome::Failed(format!("读取压缩项失败: {}", e));
+            }
         };
+
+        // 安全跳过 ZIP 内部符号链接，杜绝软链逃逸写任意文件
+        if entry.is_symlink() {
+            continue;
+        }
 
         let Some(rel_path) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
             continue;
@@ -956,20 +1015,48 @@ fn install_zip(
             let out_file = match File::create(&out_path) {
                 Ok(f) => f,
                 Err(e) => {
-                    return InstallOutcome::Failed(format!("写入文件失败: {}", explain_io_error(&e)))
+                    cleanup_if_fresh(&target_dir);
+                    return InstallOutcome::Failed(format!(
+                        "写入文件失败: {}",
+                        explain_io_error(&e)
+                    ));
                 }
             };
             // 大文件套 512KB 写缓冲减少虚拟磁盘系统调用次数；小文件直接写出零额外分配
             let entry_size = entry.size();
+            let entry_cap = entry_size.saturating_add(MAX_ENTRY_OVERRUN_BYTES);
             let write_res = if entry_size >= 64 * 1024 {
                 let mut writer = BufWriter::with_capacity(512 * 1024, out_file);
-                copy_zip_entry(&mut entry, &mut writer, &mut copy_buf, my_skip_gen, skip_gen, stop_flag)
-                    .and_then(|()| writer.flush().map_err(|e| InstallOutcome::Failed(format!("刷盘写入失败: {}", explain_io_error(&e)))))
+                copy_zip_entry(
+                    &mut entry,
+                    &mut writer,
+                    &mut copy_buf,
+                    entry_cap,
+                    &mut total_written,
+                    my_skip_gen,
+                    skip_gen,
+                    stop_flag,
+                )
+                .and_then(|()| {
+                    writer.flush().map_err(|e| {
+                        InstallOutcome::Failed(format!("刷盘写入失败: {}", explain_io_error(&e)))
+                    })
+                })
             } else {
                 let mut writer = out_file;
-                copy_zip_entry(&mut entry, &mut writer, &mut copy_buf, my_skip_gen, skip_gen, stop_flag)
+                copy_zip_entry(
+                    &mut entry,
+                    &mut writer,
+                    &mut copy_buf,
+                    entry_cap,
+                    &mut total_written,
+                    my_skip_gen,
+                    skip_gen,
+                    stop_flag,
+                )
             };
             if let Err(early_outcome) = write_res {
+                cleanup_if_fresh(&target_dir);
                 return early_outcome;
             }
 
@@ -988,13 +1075,18 @@ fn install_zip(
     let has_panda_marker = marker_path.is_file();
 
     // 智能识别「ZIP 套壳安装包」（无 .panda-main.txt，且内部仅含 1 个 MSI 或 1 个安装引擎 EXE）
-    // 自动交由串行安装通道静默安装，绝不把 Setup.exe 安装向导错建到桌面上！
+    // 自动移入系统临时暂存目录并清理目标空目录，避免与 /DIR= 目标路径自锁或残留安装程序副本！
     if !has_panda_marker {
         if let Some((inst_path, inst_kind)) =
             detect_wrapped_installer(&exe_candidates, &msi_candidates)
         {
+            let (staged_path, stage_dir) = stage_wrapped_installer(&inst_path);
+            if stage_dir.is_some() {
+                cleanup_if_fresh(&target_dir);
+            }
             return InstallOutcome::DeferredInstaller {
-                installer_path: inst_path,
+                installer_path: staged_path,
+                stage_dir,
                 detected_kind: inst_kind,
             };
         }
@@ -1002,12 +1094,8 @@ fn install_zip(
 
     let main_exe = if let Ok(rel_exe) = fs::read_to_string(&marker_path) {
         let _ = fs::remove_file(&marker_path);
-        let candidate = target_dir.join(rel_exe.trim());
-        if candidate.is_file() {
-            Some(candidate)
-        } else {
-            pick_best_exe(&target_dir, &item.name, &exe_candidates)
-        }
+        resolve_safe_marker_exe(&target_dir, &rel_exe)
+            .or_else(|| pick_best_exe(&target_dir, &item.name, &exe_candidates))
     } else {
         pick_best_exe(&target_dir, &item.name, &exe_candidates)
     };
@@ -1023,14 +1111,18 @@ fn install_zip(
     InstallOutcome::Success
 }
 
+#[allow(clippy::too_many_arguments)]
 fn copy_zip_entry<R: Read, W: Write>(
     reader: &mut R,
     writer: &mut W,
     buf: &mut [u8],
+    entry_cap: u64,
+    total_written: &mut u64,
     my_skip_gen: u64,
     skip_gen: &Arc<AtomicU64>,
     stop_flag: &Arc<AtomicBool>,
 ) -> Result<(), InstallOutcome> {
+    let mut entry_written: u64 = 0;
     loop {
         if stop_flag.load(Ordering::SeqCst) {
             return Err(InstallOutcome::Stopped);
@@ -1041,16 +1133,98 @@ fn copy_zip_entry<R: Read, W: Write>(
         match reader.read(buf) {
             Ok(0) => return Ok(()),
             Ok(n) => {
-                if let Err(e) = writer.write_all(&buf[..n]) {
-                    return Err(InstallOutcome::Failed(format!(
-                        "解压写入失败: {}",
-                        explain_io_error(&e)
-                    )));
+                let n_u64 = n as u64;
+                entry_written = entry_written.saturating_add(n_u64);
+                *total_written = total_written.saturating_add(n_u64);
+                if entry_written > entry_cap || *total_written > MAX_ZIP_EXTRACT_BYTES {
+                    return Err(InstallOutcome::Failed(
+                        "安全拦截：检测到异常压缩比或超出安全解压上限（疑似损坏包/ZIP 炸弹）"
+                            .to_string(),
+                    ));
+                }
+                if let Some(chunk) = buf.get(..n) {
+                    if let Err(e) = writer.write_all(chunk) {
+                        return Err(InstallOutcome::Failed(format!(
+                            "解压写入失败: {}",
+                            explain_io_error(&e)
+                        )));
+                    }
                 }
             }
             Err(e) => return Err(InstallOutcome::Failed(format!("解压读取失败: {}", e))),
         }
     }
+}
+
+/// 严格校验 .panda-main.txt 入口标记，防止恶意 ZIP 借绝对路径或 `..` 路径穿越指向任意系统程序
+fn resolve_safe_marker_exe(target_dir: &Path, raw_rel: &str) -> Option<PathBuf> {
+    let trimmed = raw_rel.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('\r')
+        || trimmed.contains('\n')
+        || trimmed.contains('\0')
+    {
+        return None;
+    }
+    let rel = Path::new(trimmed);
+    if rel.is_absolute()
+        || rel
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir | std::path::Component::Prefix(_)))
+    {
+        return None;
+    }
+    let candidate = target_dir.join(rel);
+    if !candidate.is_file() {
+        return None;
+    }
+    let is_exe = candidate
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|e| e.eq_ignore_ascii_case("exe"))
+        .unwrap_or(false);
+    if !is_exe {
+        return None;
+    }
+    let canon_root = fs::canonicalize(target_dir).ok()?;
+    let canon_cand = fs::canonicalize(&candidate).ok()?;
+    if canon_cand.starts_with(&canon_root) {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+/// 将从 ZIP 识别出的套壳安装程序转移到独立临时目录运行，避免覆盖自身目录或在安装目录残留 Setup.exe
+fn stage_wrapped_installer(extracted_path: &Path) -> (PathBuf, Option<PathBuf>) {
+    let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let stage_dir = std::env::temp_dir()
+        .join("panda-installer-stage")
+        .join(format!("{}-{}", std::process::id(), seq));
+    if fs::create_dir_all(&stage_dir).is_err() {
+        return (extracted_path.to_path_buf(), None);
+    }
+    let fname = extracted_path
+        .file_name()
+        .unwrap_or_else(|| std::ffi::OsStr::new("setup.exe"));
+    let staged_file = stage_dir.join(fname);
+    if fs::rename(extracted_path, &staged_file).is_ok() {
+        return (staged_file, Some(stage_dir));
+    }
+    if fs::copy(extracted_path, &staged_file).is_ok() {
+        let _ = fs::remove_file(extracted_path);
+        return (staged_file, Some(stage_dir));
+    }
+    let _ = fs::remove_dir_all(&stage_dir);
+    (extracted_path.to_path_buf(), None)
+}
+
+/// 清洗 PowerShell 单引号字符串并剔除换行/空字节控制字符
+fn sanitize_ps_single_quoted(raw: &str) -> String {
+    raw.chars()
+        .filter(|&c| !matches!(c, '\r' | '\n' | '\0'))
+        .collect::<String>()
+        .replace('\'', "''")
 }
 
 /// 判断解压结果是否为「ZIP 套壳安装包」：
@@ -1061,13 +1235,19 @@ fn detect_wrapped_installer(
     exe_candidates: &[PathBuf],
     msi_candidates: &[PathBuf],
 ) -> Option<(PathBuf, InstallerKind)> {
-    if msi_candidates.len() == 1 && exe_candidates.is_empty() {
-        return Some((msi_candidates[0].clone(), InstallerKind::Msi));
+    if let (Some(msi), true) = (
+        msi_candidates.first(),
+        msi_candidates.len() == 1 && exe_candidates.is_empty(),
+    ) {
+        return Some((msi.clone(), InstallerKind::Msi));
     }
-    if exe_candidates.len() == 1 && msi_candidates.is_empty() {
-        let exe = &exe_candidates[0];
+    if let (Some(exe), true) = (
+        exe_candidates.first(),
+        exe_candidates.len() == 1 && msi_candidates.is_empty(),
+    ) {
         let kind = crate::scanner::detect_installer_kind(exe, "exe");
-        let is_known_engine = !matches!(kind, InstallerKind::ExeGeneric | InstallerKind::ZipPortable);
+        let is_known_engine =
+            !matches!(kind, InstallerKind::ExeGeneric | InstallerKind::ZipPortable);
         let name_looks_installer = exe
             .file_stem()
             .and_then(|s| s.to_str())
@@ -1132,7 +1312,7 @@ fn pick_best_exe(target_dir: &Path, app_name: &str, candidates: &[PathBuf]) -> O
         .cloned()
 }
 
-/// 一次性调用 1 次 PowerShell COM 批量创建所有 ZIP 桌面快捷方式（避免 N 次冷启动浪费几十秒）
+/// 一次性调用 1 次 PowerShell COM 批量创建所有 ZIP 桌面快捷方式（采用绝对路径 + EncodedCommand 防止注入与编码乱码）
 fn create_desktop_shortcuts_batch(entries: &[(String, PathBuf)]) -> Result<usize, String> {
     if entries.is_empty() {
         return Ok(0);
@@ -1143,13 +1323,14 @@ fn create_desktop_shortcuts_batch(entries: &[(String, PathBuf)]) -> Result<usize
          $ok = 0;\n",
     );
     for (name, target_exe) in entries {
-        let clean_name = sanitize_filename(name).replace('\'', "''");
-        let safe_target = target_exe.display().to_string().replace('\'', "''");
-        let work_dir = target_exe
-            .parent()
-            .map(|p| p.display().to_string())
-            .unwrap_or_default()
-            .replace('\'', "''");
+        let clean_name = sanitize_ps_single_quoted(&sanitize_filename(name));
+        let safe_target = sanitize_ps_single_quoted(&target_exe.display().to_string());
+        let work_dir = sanitize_ps_single_quoted(
+            &target_exe
+                .parent()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+        );
         script.push_str(&format!(
             "try {{ \
                $lnk = $ws.CreateShortcut((Join-Path $desk '{}.lnk')); \
@@ -1163,8 +1344,17 @@ fn create_desktop_shortcuts_batch(entries: &[(String, PathBuf)]) -> Result<usize
     }
     script.push_str("Write-Output $ok");
 
-    let mut cmd = Command::new("powershell");
-    cmd.args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script]);
+    let encoded = crate::model::encode_powershell_utf16le_base64(&script);
+    let ps_exe = crate::model::win_system_exe(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let mut cmd = Command::new(ps_exe);
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-WindowStyle",
+        "Hidden",
+        "-EncodedCommand",
+        &encoded,
+    ]);
     #[cfg(target_os = "windows")]
     cmd.creation_flags(CREATE_NO_WINDOW);
 
@@ -1401,5 +1591,28 @@ mod tests {
         assert!(looks_like_installer_name("MyApp_Installer_2.0"));
         assert!(!looks_like_installer_name("geek"));
         assert!(!looks_like_installer_name("Telegram"));
+    }
+
+    #[test]
+    fn test_resolve_safe_marker_exe_blocks_traversal() {
+        let dir = std::env::temp_dir().join("panda-marker-sec-test");
+        let _ = fs::create_dir_all(&dir);
+        let safe_exe = dir.join("app.exe");
+        let _ = fs::write(&safe_exe, b"MZ");
+        let bad_bat = dir.join("run.bat");
+        let _ = fs::write(&bad_bat, b"echo hi");
+
+        assert!(resolve_safe_marker_exe(&dir, "app.exe").is_some());
+        assert!(resolve_safe_marker_exe(&dir, "run.bat").is_none());
+        assert!(resolve_safe_marker_exe(&dir, r"..\..\Windows\System32\cmd.exe").is_none());
+        assert!(resolve_safe_marker_exe(&dir, r"C:\Windows\System32\cmd.exe").is_none());
+        assert!(resolve_safe_marker_exe(&dir, "app.exe\n; calc.exe").is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_sanitize_ps_single_quoted() {
+        assert_eq!(sanitize_ps_single_quoted("a'b\nc\rd\0"), "a''bcd");
     }
 }

@@ -922,7 +922,9 @@ impl InstallerApp {
                         .clicked()
                     {
                         let _ = std::fs::create_dir_all(&self.packages_dir);
-                        let _ = Command::new("explorer").arg(&self.packages_dir).spawn();
+                        let _ = Command::new(crate::model::win_system_exe("explorer.exe"))
+                            .arg(&self.packages_dir)
+                            .spawn();
                     }
                 });
             });
@@ -1709,7 +1711,21 @@ impl InstallerApp {
             } else {
                 0.0
             };
-            let text = if self.total_to_install > 0 {
+            let active_now = self
+                .items
+                .iter()
+                .filter(|i| matches!(i.status, InstallStatus::Installing))
+                .count();
+            let text = if is_running && self.total_to_install > 0 {
+                if active_now > 1 {
+                    format!(
+                        "并行 {} 项 · 已完成 {} / {}",
+                        active_now, self.completed_count, self.total_to_install
+                    )
+                } else {
+                    format!("已完成 {} / {}", self.completed_count, self.total_to_install)
+                }
+            } else if self.total_to_install > 0 {
                 format!("已完成 {} / {}", self.completed_count, self.total_to_install)
             } else {
                 format!("共 {} 项 · 已选 {} 项", self.items.len(), selected_count)
@@ -1728,7 +1744,9 @@ impl InstallerApp {
                         .on_hover_text(format!("打开独立排查报告: {}", rp.display()))
                         .clicked()
                     {
-                        let _ = Command::new("notepad").arg(rp).spawn();
+                        let _ = Command::new(crate::model::win_system_exe(r"System32\notepad.exe"))
+                            .arg(rp)
+                            .spawn();
                     }
                 }
                 if self.show_logs && mini_chip(ui, "清空").clicked() {
@@ -1974,7 +1992,9 @@ impl InstallerApp {
 
         if open_report {
             if let Some(ref rp) = modal.report_path {
-                let _ = Command::new("notepad").arg(rp).spawn();
+                let _ = Command::new(crate::model::win_system_exe(r"System32\notepad.exe"))
+                    .arg(rp)
+                    .spawn();
             }
         }
         if open_dir {
@@ -1984,7 +2004,9 @@ impl InstallerApp {
                 PathBuf::from(self.install_dir.trim())
             };
             let _ = std::fs::create_dir_all(&target_dir);
-            let _ = Command::new("explorer").arg(&target_dir).spawn();
+            let _ = Command::new(crate::model::win_system_exe("explorer.exe"))
+                .arg(&target_dir)
+                .spawn();
         }
         if goto_install {
             self.active_tab = ActiveTab::InstallList;

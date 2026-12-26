@@ -892,11 +892,20 @@ foreach ($p in $pairs) {
 if ($out.Count -eq 0) { '[]' } else { $out | ConvertTo-Json -Compress -AsArray }
 "#;
 
-    // 兼容 Windows PowerShell 5.1（5.1 没有 ConvertTo-Json -AsArray）
+    // 兼容 Windows PowerShell 5.1（5.1 没有 ConvertTo-Json -AsArray），通过绝对路径 + EncodedCommand 防止 PATH 劫持
     let script_ps51 = script.replace("-Compress -AsArray", "-Compress");
+    let encoded = crate::model::encode_powershell_utf16le_base64(&script_ps51);
+    let ps_exe = crate::model::win_system_exe(r"System32\WindowsPowerShell\v1.0\powershell.exe");
 
-    let mut cmd = Command::new("powershell");
-    cmd.args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script_ps51]);
+    let mut cmd = Command::new(ps_exe);
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-WindowStyle",
+        "Hidden",
+        "-EncodedCommand",
+        &encoded,
+    ]);
     #[cfg(target_os = "windows")]
     cmd.creation_flags(CREATE_NO_WINDOW);
 

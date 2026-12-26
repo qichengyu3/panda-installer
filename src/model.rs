@@ -234,12 +234,80 @@ impl WindowState {
 
     pub fn save(&self, path: &std::path::Path) {
         if let Ok(text) = toml::to_string_pretty(self) {
-            let tmp = path.with_extension("toml.tmp");
-            if std::fs::write(&tmp, text).is_ok() {
-                let _ = std::fs::rename(&tmp, path);
+            let _ = atomic_write_text(path, &text);
+        }
+    }
+}
+
+/// 原子写文本文件（写 .tmp 后带杀软锁文件重试重命名，失败自动清理 .tmp 不留垃圾）
+pub fn atomic_write_text(path: &std::path::Path, content: &str) -> Result<(), String> {
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, content).map_err(|e| format!("写入临时文件失败: {}", e))?;
+    for attempt in 0..3 {
+        match std::fs::rename(&tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(e) if attempt < 2 => {
+                let _ = e;
+                std::thread::sleep(std::time::Duration::from_millis(40));
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!("替换目标文件失败: {}", e));
             }
         }
     }
+    Ok(())
+}
+
+/// 解析 Windows 系统目录下受信任的绝对可执行路径（防止管理员提权进程遭遇 PATH / 当前目录劫持）
+pub fn win_system_exe(rel_under_system_root: &str) -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        let sys_root = std::env::var("SystemRoot")
+            .or_else(|_| std::env::var("WINDIR"))
+            .unwrap_or_else(|_| r"C:\Windows".to_string());
+        let full = PathBuf::from(sys_root).join(rel_under_system_root);
+        if full.is_file() {
+            return full;
+        }
+    }
+    PathBuf::from(rel_under_system_root)
+}
+
+/// 将 PowerShell 脚本编码为 UTF-16LE Base64（配合 `-EncodedCommand` 彻底免疫命令注入、引号逃逸与 GBK 编码乱码）
+pub fn encode_powershell_utf16le_base64(script: &str) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut bytes = Vec::with_capacity(script.len() * 2);
+    for unit in script.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    let (chunks, rem) = bytes.as_chunks::<3>();
+    for c in chunks {
+        let n = ((c[0] as u32) << 16) | ((c[1] as u32) << 8) | (c[2] as u32);
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
+        out.push(TABLE[(n & 0x3F) as usize] as char);
+    }
+    match rem {
+        [b0] => {
+            let n = (*b0 as u32) << 16;
+            out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+            out.push('=');
+            out.push('=');
+        }
+        [b0, b1] => {
+            let n = ((*b0 as u32) << 16) | ((*b1 as u32) << 8);
+            out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+            out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
+            out.push('=');
+        }
+        _ => {}
+    }
+    out
 }
 
 #[cfg(target_os = "windows")]
@@ -452,9 +520,10 @@ pub mod win_pos {
         if hr != 0 || raw_ptr.is_null() {
             return None;
         }
+        const MAX_WIN_PATH: usize = 32_768;
         let mut len = 0usize;
         unsafe {
-            while *raw_ptr.add(len) != 0 {
+            while len < MAX_WIN_PATH && *raw_ptr.add(len) != 0 {
                 len += 1;
             }
             let slice = std::slice::from_raw_parts(raw_ptr, len);
@@ -813,5 +882,12 @@ mod tests {
         let (dir, changed) = ensure_valid_install_dir("Q:\\NonExistentDrive\\Apps");
         assert!(changed);
         assert!(dir.ends_with("\\Software"));
+    }
+
+    #[test]
+    fn test_encode_powershell_utf16le_base64() {
+        // "hi" -> UTF-16LE [0x68, 0x00, 0x69, 0x00] -> Base64 "aABpAA=="
+        assert_eq!(encode_powershell_utf16le_base64("hi"), "aABpAA==");
+        assert_eq!(encode_powershell_utf16le_base64(""), "");
     }
 }
