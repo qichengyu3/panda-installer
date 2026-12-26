@@ -2,7 +2,7 @@ use crate::desktop::{
     scan_desktop_candidates, start_extract_queue, DesktopCandidate, DesktopSourceKind,
     ExtractEvent, ExtractHandle, ExtractStatus,
 };
-use crate::icon::{load_gemini_nebula_texture, load_panda_avatar_texture};
+use crate::icon::{load_daylight_canvas_texture, load_panda_avatar_texture};
 use crate::model::{ensure_valid_install_dir, AppItem, InstallStatus, WindowState};
 use crate::runner::{start_install_queue, InstallHandle, WorkerEvent};
 use crate::scanner::{
@@ -20,32 +20,24 @@ use std::time::{Duration, Instant};
 
 const MAX_LOGS: usize = 500;
 
-/// 编译期精准预乘 RGBA（严格保证 r/g/b <= a，避免 wgpu 偏色过曝）
-const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Color32 {
-    let pr = ((r as u16 * a as u16 + 127) / 255) as u8;
-    let pg = ((g as u16 * a as u16 + 127) / 255) as u8;
-    let pb = ((b as u16 * a as u16 + 127) / 255) as u8;
-    Color32::from_rgba_premultiplied(pr, pg, pb, a)
-}
-
-// Gemini 极光 + 统一高对比玻璃色板（杜绝浅色模式发白与偏色）
-const GEMINI_TOPBAR: Color32 = rgba(18, 20, 34, 180); // 顶部统一深靛磨砂导航
-const GEMINI_CAPSULE: Color32 = rgba(24, 27, 46, 160); // 主交互胶囊面板
-const GEMINI_CARD: Color32 = rgba(22, 25, 44, 134); // 列表卡片统一轻透玻璃
-const GEMINI_BOTTOM: Color32 = rgba(18, 20, 34, 190); // 底部统一操作栏
-const GEMINI_SURFACE_DEEP: Color32 = rgba(14, 16, 28, 200); // 统一深靛进度槽/日志底
-const GEMINI_INPUT_BG: Color32 = rgba(14, 17, 30, 215); // 输入框暗色玻璃底（永不发白）
-const GEMINI_CHIP: Color32 = rgba(46, 52, 86, 148); // 统一胶囊标签/次级按钮
-const GEMINI_BORDER: Color32 = rgba(138, 152, 214, 82); // 清晰细腻玻璃亮边
-const GEMINI_DIVIDER: Color32 = rgba(120, 134, 196, 62);
-const GEMINI_TEXT: Color32 = Color32::from_rgb(246, 248, 255); // #f6f8ff 高醒目纯亮冰白主字
-const GEMINI_MUTED: Color32 = Color32::from_rgb(202, 210, 232); // #cad2e8 清晰高对比次级银蓝字
-const GEMINI_HINT: Color32 = Color32::from_rgb(162, 174, 208); // #a2aed0 清晰占位提示字
-const GEMINI_BLUE: Color32 = Color32::from_rgb(156, 198, 255); // #9cc6ff 醒目 Gemini 冰蓝强调
-const GEMINI_BLUE_INK: Color32 = Color32::from_rgb(10, 15, 28); // 淡蓝主按钮深墨字
-const GEMINI_GREEN: Color32 = Color32::from_rgb(112, 234, 160); // #70eaa0 醒目成功翡翠绿
-const GEMINI_AMBER: Color32 = Color32::from_rgb(255, 218, 106); // #ffda6a 醒目提示金黄
-const GEMINI_RED: Color32 = Color32::from_rgb(255, 140, 132); // #ff8c84 醒目错误珊瑚红
+// 白天简洁大气浅瓷色板（纯白卡片 + 浅瓷灰底 + 高对比墨蓝文字，清爽不刺眼）
+const GEMINI_TOPBAR: Color32 = Color32::from_rgb(255, 255, 255); // 纯白顶栏
+const GEMINI_CAPSULE: Color32 = Color32::from_rgb(255, 255, 255); // 纯白主控胶囊
+const GEMINI_CARD: Color32 = Color32::from_rgb(255, 255, 255); // 纯白软件卡片
+const GEMINI_BOTTOM: Color32 = Color32::from_rgb(255, 255, 255); // 纯白底栏
+const GEMINI_SURFACE_DEEP: Color32 = Color32::from_rgb(241, 245, 249); // 浅灰蓝进度槽/日志区 (#F1F5F9)
+const GEMINI_INPUT_BG: Color32 = Color32::from_rgb(244, 247, 252); // 浅冷白输入框底 (#F4F7FC)
+const GEMINI_CHIP: Color32 = Color32::from_rgb(241, 245, 249); // 浅灰蓝标签与次级胶囊 (#F1F5F9)
+const GEMINI_BORDER: Color32 = Color32::from_rgb(220, 228, 239); // 细腻淡灰蓝描边 (#DCE4EF)
+const GEMINI_DIVIDER: Color32 = Color32::from_rgb(226, 232, 240); // 分割线 (#E2E8F0)
+const GEMINI_TEXT: Color32 = Color32::from_rgb(15, 23, 42); // #0F172A 清晰深墨黑主字
+const GEMINI_MUTED: Color32 = Color32::from_rgb(71, 85, 105); // #475569 清晰中灰蓝次级字
+const GEMINI_HINT: Color32 = Color32::from_rgb(148, 163, 184); // #94A3B8 柔和占位提示字
+const GEMINI_BLUE: Color32 = Color32::from_rgb(37, 99, 235); // #2563EB 大气澄净科技蓝主强调
+const GEMINI_BLUE_INK: Color32 = Color32::from_rgb(255, 255, 255); // 主按钮纯白文字
+const GEMINI_GREEN: Color32 = Color32::from_rgb(21, 128, 61); // #15803D 清晰成功翠绿
+const GEMINI_AMBER: Color32 = Color32::from_rgb(180, 83, 9); // #B45309 清晰提示琥珀
+const GEMINI_RED: Color32 = Color32::from_rgb(220, 38, 38); // #DC2626 清晰错误朱红
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveTab {
@@ -114,8 +106,6 @@ pub struct InstallerApp {
     // 共用状态
     window_title: String,
     window_state_path: PathBuf,
-    use_acrylic_glass: bool,
-    is_software_render: bool,
     cached_hwnd: Option<isize>,
     titlebar_applied: bool,
     pending_restore_pos: Option<(i32, i32)>,
@@ -142,11 +132,9 @@ impl InstallerApp {
         window_state_path: PathBuf,
         initial_zoom: f32,
         pending_restore_pos: Option<(i32, i32)>,
-        use_acrylic_glass: bool,
-        is_software_render: bool,
     ) -> Self {
         setup_chinese_fonts(&cc.egui_ctx);
-        configure_gemini_style(&cc.egui_ctx);
+        configure_daylight_style(&cc.egui_ctx);
 
         let packages_dir = resolve_default_packages_dir();
         let cfg_path = config_path_for_packages_dir(&packages_dir);
@@ -154,7 +142,7 @@ impl InstallerApp {
         let (valid_install_dir, install_dir_adjusted) =
             ensure_valid_install_dir(&saved.install_dir);
         let panda_avatar = load_panda_avatar_texture(&cc.egui_ctx);
-        let nebula_bg = load_gemini_nebula_texture(&cc.egui_ctx, use_acrylic_glass);
+        let nebula_bg = load_daylight_canvas_texture(&cc.egui_ctx);
 
         let mut app = Self {
             active_tab: ActiveTab::InstallList,
@@ -201,8 +189,6 @@ impl InstallerApp {
             show_logs: false,
             window_title,
             window_state_path,
-            use_acrylic_glass,
-            is_software_render,
             cached_hwnd: None,
             titlebar_applied: false,
             pending_restore_pos,
@@ -594,11 +580,7 @@ impl InstallerApp {
 
 impl eframe::App for InstallerApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        if self.use_acrylic_glass {
-            egui::Rgba::TRANSPARENT.to_array()
-        } else {
-            Color32::from_rgb(10, 10, 17).to_normalized_gamma_f32()
-        }
+        Color32::from_rgb(245, 247, 251).to_normalized_gamma_f32()
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -643,11 +625,11 @@ impl eframe::App for InstallerApp {
             self.cached_hwnd = crate::model::win_pos::find_window_handle(&self.window_title);
         }
 
-        // 首帧按 Win10/Win11 版本自适应应用深色标题栏与原生 Acrylic 毛玻璃
+        // 首帧为 Windows 10 / 11 应用明亮简洁的浅色原生标题栏与圆角
         if !self.titlebar_applied {
             #[cfg(target_os = "windows")]
             if let Some(hwnd) = self.cached_hwnd {
-                if crate::model::win_pos::apply_gemini_frosted_glass(hwnd, self.use_acrylic_glass) {
+                if crate::model::win_pos::apply_daylight_window_chrome(hwnd) {
                     self.titlebar_applied = true;
                 }
             }
@@ -737,20 +719,17 @@ impl eframe::App for InstallerApp {
                 let full_rect = ui.max_rect();
                 egui::Image::new((self.nebula_bg.id(), full_rect.size())).paint_at(ui, full_rect);
 
-                // 1. 顶部一体化磨砂导航栏
+                // 1. 顶部纯白一体化导航栏
                 egui::TopBottomPanel::top("gemini_topbar")
                     .frame(
                         egui::Frame::NONE
                             .fill(GEMINI_TOPBAR)
-                            .inner_margin(Margin::symmetric(18, 9))
+                            .inner_margin(Margin::symmetric(20, 10))
                             .stroke(Stroke::new(1.0_f32, GEMINI_DIVIDER)),
                     )
                     .show_inside(ui, |ui| {
                         self.render_topbar(ui, is_busy);
                     });
-
-                // 边缘流动极光边框（软件渲染模式降低重绘帧率，保持低 CPU 占用）
-                draw_flowing_border_glow(ctx, ui.painter(), full_rect, self.is_software_render);
 
                 // 2. 底部磨砂状态与一键操作栏
                 egui::TopBottomPanel::bottom("gemini_bottom")
@@ -1018,8 +997,8 @@ impl InstallerApp {
                                             .strong()
                                             .color(GEMINI_RED),
                                     )
-                                    .fill(Color32::from_rgba_unmultiplied(120, 34, 34, 155))
-                                    .stroke(Stroke::new(1.0_f32, GEMINI_RED))
+                                    .fill(Color32::from_rgb(254, 242, 242))
+                                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(252, 165, 165)))
                                     .corner_radius(CornerRadius::same(99)),
                                 )
                                 .on_hover_text(format!(
@@ -1289,7 +1268,7 @@ impl InstallerApp {
                     let border = match item.status {
                         InstallStatus::Installing => GEMINI_BLUE,
                         InstallStatus::Failed(_) => GEMINI_RED,
-                        _ if item.selected => Color32::from_rgb(92, 108, 168),
+                        _ if item.selected => Color32::from_rgb(96, 165, 250),
                         _ => GEMINI_BORDER,
                     };
 
@@ -1367,50 +1346,36 @@ impl InstallerApp {
                                                 status_pill(
                                                     ui,
                                                     "安装中",
-                                                    Color32::from_rgba_unmultiplied(
-                                                        54, 72, 152, 165,
-                                                    ),
-                                                    GEMINI_TEXT,
+                                                    Color32::from_rgb(235, 243, 255),
                                                     GEMINI_BLUE,
+                                                    Color32::from_rgb(147, 197, 253),
                                                 );
                                             }
                                             InstallStatus::Success => {
                                                 status_pill(
                                                     ui,
                                                     "已完成",
-                                                    Color32::from_rgba_unmultiplied(
-                                                        26, 98, 58, 155,
-                                                    ),
+                                                    Color32::from_rgb(232, 248, 239),
                                                     GEMINI_GREEN,
-                                                    Color32::from_rgba_unmultiplied(
-                                                        98, 212, 142, 175,
-                                                    ),
+                                                    Color32::from_rgb(134, 239, 172),
                                                 );
                                             }
                                             InstallStatus::Skipped => {
                                                 status_pill(
                                                     ui,
                                                     "已跳过",
-                                                    Color32::from_rgba_unmultiplied(
-                                                        108, 78, 24, 150,
-                                                    ),
+                                                    Color32::from_rgb(254, 247, 228),
                                                     GEMINI_AMBER,
-                                                    Color32::from_rgba_unmultiplied(
-                                                        218, 172, 68, 170,
-                                                    ),
+                                                    Color32::from_rgb(252, 211, 77),
                                                 );
                                             }
                                             InstallStatus::Failed(err) => {
                                                 status_pill(
                                                     ui,
                                                     "失败",
-                                                    Color32::from_rgba_unmultiplied(
-                                                        128, 36, 36, 165,
-                                                    ),
+                                                    Color32::from_rgb(254, 238, 238),
                                                     GEMINI_RED,
-                                                    Color32::from_rgba_unmultiplied(
-                                                        238, 108, 102, 185,
-                                                    ),
+                                                    Color32::from_rgb(252, 165, 165),
                                                 )
                                                 .on_hover_text(err);
                                             }
@@ -1520,7 +1485,7 @@ impl InstallerApp {
                     let border = match item.status {
                         ExtractStatus::Extracting => GEMINI_BLUE,
                         ExtractStatus::Failed(_) => GEMINI_RED,
-                        _ if item.selected => Color32::from_rgb(92, 108, 168),
+                        _ if item.selected => Color32::from_rgb(96, 165, 250),
                         _ => GEMINI_BORDER,
                     };
 
@@ -1618,26 +1583,26 @@ impl InstallerApp {
                                             status_pill(
                                                 ui,
                                                 "可提取",
-                                                Color32::from_rgba_unmultiplied(36, 74, 140, 155),
+                                                Color32::from_rgb(235, 243, 255),
                                                 GEMINI_BLUE,
-                                                Color32::from_rgba_unmultiplied(110, 162, 245, 175),
+                                                Color32::from_rgb(147, 197, 253),
                                             );
                                         }
                                         ExtractStatus::AlreadyExists => {
                                             status_pill(
                                                 ui,
                                                 "已有",
-                                                Color32::from_rgba_unmultiplied(118, 86, 28, 150),
+                                                Color32::from_rgb(254, 247, 228),
                                                 GEMINI_AMBER,
-                                                Color32::from_rgba_unmultiplied(228, 180, 74, 170),
+                                                Color32::from_rgb(252, 211, 77),
                                             );
                                         }
                                         ExtractStatus::Extracting => {
                                             status_pill(
                                                 ui,
                                                 "提取中",
-                                                Color32::from_rgba_unmultiplied(64, 76, 168, 165),
-                                                GEMINI_TEXT,
+                                                Color32::from_rgb(232, 238, 255),
+                                                GEMINI_BLUE,
                                                 GEMINI_BLUE,
                                             );
                                         }
@@ -1645,9 +1610,9 @@ impl InstallerApp {
                                             status_pill(
                                                 ui,
                                                 "已提取",
-                                                Color32::from_rgba_unmultiplied(26, 98, 58, 155),
+                                                Color32::from_rgb(232, 248, 239),
                                                 GEMINI_GREEN,
-                                                Color32::from_rgba_unmultiplied(98, 212, 142, 175),
+                                                Color32::from_rgb(134, 239, 172),
                                             );
                                         }
                                         ExtractStatus::Skipped => {
@@ -1663,9 +1628,9 @@ impl InstallerApp {
                                             status_pill(
                                                 ui,
                                                 "失败",
-                                                Color32::from_rgba_unmultiplied(128, 36, 36, 165),
+                                                Color32::from_rgb(254, 238, 238),
                                                 GEMINI_RED,
-                                                Color32::from_rgba_unmultiplied(238, 108, 102, 185),
+                                                Color32::from_rgb(252, 165, 165),
                                             )
                                             .on_hover_text(err);
                                         }
@@ -1835,7 +1800,7 @@ impl InstallerApp {
                 ui.painter().rect_filled(
                     screen,
                     CornerRadius::ZERO,
-                    Color32::from_rgba_unmultiplied(8, 9, 16, 175),
+                    Color32::from_rgba_unmultiplied(15, 23, 42, 95),
                 );
                 if resp.clicked() {
                     close_now = true;
@@ -1855,14 +1820,14 @@ impl InstallerApp {
             .fixed_size(Vec2::new(modal_w, modal_h))
             .frame(
                 egui::Frame::NONE
-                    .fill(Color32::from_rgba_unmultiplied(22, 25, 42, 248))
-                    .corner_radius(CornerRadius::same(22))
+                    .fill(Color32::WHITE)
+                    .corner_radius(CornerRadius::same(20))
                     .stroke(Stroke::new(
-                        1.2_f32,
+                        1.0_f32,
                         if has_failures {
-                            Color32::from_rgba_unmultiplied(238, 118, 112, 185)
+                            Color32::from_rgb(252, 165, 165)
                         } else {
-                            Color32::from_rgba_unmultiplied(142, 164, 240, 175)
+                            GEMINI_BORDER
                         },
                     ))
                     .inner_margin(Margin::symmetric(24, 20)),
@@ -1899,35 +1864,32 @@ impl InstallerApp {
                         status_pill(
                             ui,
                             &format!("成功 {}", modal.success),
-                            Color32::from_rgba_unmultiplied(26, 98, 58, 160),
+                            Color32::from_rgb(232, 248, 239),
                             GEMINI_GREEN,
-                            Color32::from_rgba_unmultiplied(98, 212, 142, 180),
+                            Color32::from_rgb(134, 239, 172),
                         );
                         status_pill(
                             ui,
                             &format!("失败 {}", modal.failed),
-                            Color32::from_rgba_unmultiplied(128, 36, 36, 165),
+                            Color32::from_rgb(254, 238, 238),
                             GEMINI_RED,
-                            Color32::from_rgba_unmultiplied(238, 108, 102, 185),
+                            Color32::from_rgb(252, 165, 165),
                         );
                         status_pill(
                             ui,
                             &format!("跳过 {}", modal.skipped),
-                            Color32::from_rgba_unmultiplied(118, 86, 28, 155),
+                            Color32::from_rgb(254, 247, 228),
                             GEMINI_AMBER,
-                            Color32::from_rgba_unmultiplied(228, 180, 74, 175),
+                            Color32::from_rgb(252, 211, 77),
                         );
                     });
 
                     if has_failures {
                         ui.add_space(12.0);
                         egui::Frame::NONE
-                            .fill(GEMINI_INPUT_BG)
+                            .fill(Color32::from_rgb(254, 246, 246))
                             .corner_radius(CornerRadius::same(12))
-                            .stroke(Stroke::new(
-                                1.0_f32,
-                                Color32::from_rgba_unmultiplied(225, 106, 100, 120),
-                            ))
+                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(254, 202, 202)))
                             .inner_margin(Margin::symmetric(12, 8))
                             .show(ui, |ui| {
                                 egui::ScrollArea::vertical()
@@ -2020,9 +1982,9 @@ impl InstallerApp {
 fn capsule_chip(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
     let (bg, fg, border) = if active {
         (
-            Color32::from_rgba_unmultiplied(64, 84, 148, 165),
-            GEMINI_TEXT,
-            Color32::from_rgba_unmultiplied(146, 184, 255, 175),
+            Color32::from_rgb(235, 243, 255),
+            GEMINI_BLUE,
+            Color32::from_rgb(147, 197, 253),
         )
     } else {
         (GEMINI_CHIP, GEMINI_TEXT, GEMINI_BORDER)
@@ -2037,9 +1999,9 @@ fn capsule_chip(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response 
 fn mode_pill(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
     let (bg, fg, border) = if active {
         (
-            Color32::from_rgba_unmultiplied(68, 88, 156, 175),
-            GEMINI_TEXT,
-            Color32::from_rgba_unmultiplied(150, 188, 255, 180),
+            Color32::from_rgb(235, 243, 255),
+            GEMINI_BLUE,
+            Color32::from_rgb(147, 197, 253),
         )
     } else {
         (Color32::TRANSPARENT, GEMINI_MUTED, Color32::TRANSPARENT)
@@ -2064,7 +2026,7 @@ fn gemini_primary_pill(ui: &mut egui::Ui, label: &str, enabled: bool) -> egui::R
     let (bg, fg) = if enabled {
         (GEMINI_BLUE, GEMINI_BLUE_INK)
     } else {
-        (GEMINI_CHIP, GEMINI_MUTED)
+        (Color32::from_rgb(226, 232, 240), GEMINI_HINT)
     };
     let btn = egui::Button::new(RichText::new(label).size(13.0).strong().color(fg))
         .fill(bg)
@@ -2076,8 +2038,8 @@ fn gemini_primary_pill(ui: &mut egui::Ui, label: &str, enabled: bool) -> egui::R
 
 fn danger_pill(ui: &mut egui::Ui, label: &str) -> egui::Response {
     let btn = egui::Button::new(RichText::new(label).size(12.5).strong().color(GEMINI_RED))
-        .fill(GEMINI_CHIP)
-        .stroke(Stroke::new(1.0_f32, GEMINI_RED))
+        .fill(Color32::from_rgb(254, 242, 242))
+        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(252, 165, 165)))
         .corner_radius(CornerRadius::same(99))
         .min_size(Vec2::new(92.0, 34.0));
     ui.add(btn)
@@ -2124,9 +2086,9 @@ fn aurora_progress_bar(
                 egui::pos2(x0, fill_rect.min.y),
                 egui::pos2(x1, fill_rect.max.y),
             );
-            let r = (92.0 + u * 64.0) as u8;
-            let g = (112.0 + u * 78.0) as u8;
-            let b = (232.0 + u * 23.0) as u8;
+            let r = (59.0 - u * 18.0) as u8;
+            let g = (130.0 - u * 26.0) as u8;
+            let b = (246.0 - u * 6.0) as u8;
             clip.rect_filled(sr, CornerRadius::ZERO, Color32::from_rgb(r, g, b));
         }
 
@@ -2201,20 +2163,30 @@ fn aurora_progress_bar(
         );
     }
 
-    painter.text(
-        rect.center() + Vec2::new(0.0, 1.0),
-        egui::Align2::CENTER_CENTER,
-        text,
-        egui::FontId::monospace(11.5),
-        Color32::from_rgba_unmultiplied(8, 10, 18, 170),
-    );
-    painter.text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        text,
-        egui::FontId::monospace(11.5),
-        Color32::from_rgb(245, 247, 255),
-    );
+    if clamped > 0.45 {
+        painter.text(
+            rect.center() + Vec2::new(0.0, 0.8),
+            egui::Align2::CENTER_CENTER,
+            text,
+            egui::FontId::monospace(11.5),
+            Color32::from_rgba_unmultiplied(15, 23, 42, 95),
+        );
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            text,
+            egui::FontId::monospace(11.5),
+            Color32::WHITE,
+        );
+    } else {
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            text,
+            egui::FontId::monospace(11.5),
+            GEMINI_TEXT,
+        );
+    }
 }
 
 fn tag_pill(ui: &mut egui::Ui, text: &str, fg: Color32) -> egui::Response {
@@ -2243,87 +2215,6 @@ fn status_pill(
             ui.label(RichText::new(text).size(11.0).strong().color(fg))
         })
         .response
-}
-
-/// 在窗口内容外缘绘制柔和流动的 Gemini 极光流光边框（冰白 -> 淡蓝 -> 靛紫）
-fn draw_flowing_border_glow(
-    ctx: &egui::Context,
-    painter: &egui::Painter,
-    rect: egui::Rect,
-    is_software_render: bool,
-) {
-    if ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
-        return;
-    }
-    let interval_ms = if is_software_render { 66 } else { 33 };
-    ctx.request_repaint_after(Duration::from_millis(interval_ms));
-
-    let t = (ctx.input(|i| i.time) as f32) * 0.22; // 柔和匀速绕行
-    let inset = rect.shrink(1.0);
-    let w = inset.width().max(1.0);
-    let h = inset.height().max(1.0);
-    let perim = 2.0 * (w + h);
-
-    // 极细基础玻璃轮廓
-    painter.rect_stroke(
-        inset,
-        CornerRadius::same(8),
-        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(134, 148, 212, 85)),
-        egui::StrokeKind::Inside,
-    );
-
-    // 沿四条边切分 72 段，计算绕行双流光光斑（主光斑 + 对角副光斑）
-    let total_segs = 72usize;
-    let point_on_perim = |s_norm: f32| -> egui::Pos2 {
-        let d = s_norm.rem_euclid(1.0) * perim;
-        if d <= w {
-            egui::pos2(inset.min.x + d, inset.min.y)
-        } else if d <= w + h {
-            egui::pos2(inset.max.x, inset.min.y + (d - w))
-        } else if d <= 2.0 * w + h {
-            egui::pos2(inset.max.x - (d - w - h), inset.max.y)
-        } else {
-            egui::pos2(inset.min.x, inset.max.y - (d - 2.0 * w - h).min(h))
-        }
-    };
-
-    for i in 0..total_segs {
-        let s0 = i as f32 / total_segs as f32;
-        let s1 = (i + 1) as f32 / total_segs as f32;
-        let sm = (s0 + s1) * 0.5;
-
-        let p0 = point_on_perim(s0);
-        let p1 = point_on_perim(s1);
-
-        // 跳过跨角线段（转角由基础圆角边框自然衔接）
-        if (p0.x - p1.x).abs() > 0.5 && (p0.y - p1.y).abs() > 0.5 {
-            continue;
-        }
-
-        // 主流光（淡蓝冰白）+ 对角副流光（靛紫）
-        let diff1 = (sm - t).rem_euclid(1.0);
-        let dist1 = diff1.min(1.0 - diff1);
-        let g1 = (1.0 - dist1 * 5.2).clamp(0.0, 1.0).powi(2);
-
-        let t2 = (t + 0.5).fract();
-        let diff2 = (sm - t2).rem_euclid(1.0);
-        let dist2 = diff2.min(1.0 - diff2);
-        let g2 = (1.0 - dist2 * 5.2).clamp(0.0, 1.0).powi(2);
-
-        let strength = (g1 + g2 * 0.78).min(1.0);
-        if strength < 0.03 {
-            continue;
-        }
-
-        // 淡蓝冰白 (#a8c7fa) 与 极光靛紫 (#9b87f5) 平滑混合
-        let r = (168.0 * g1 + 158.0 * g2 * 0.85).min(235.0);
-        let g = (206.0 * g1 + 138.0 * g2 * 0.85).min(240.0);
-        let b = (255.0 * (g1 + g2)).min(255.0);
-        let alpha = (strength * 210.0) as u8;
-
-        let col = Color32::from_rgba_unmultiplied(r as u8, g as u8, b as u8, alpha);
-        painter.line_segment([p0, p1], Stroke::new(1.8_f32, col));
-    }
 }
 
 fn setup_chinese_fonts(ctx: &egui::Context) {
@@ -2358,19 +2249,19 @@ fn setup_chinese_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-fn configure_gemini_style(ctx: &egui::Context) {
-    let mut visuals = egui::Visuals::dark();
+fn configure_daylight_style(ctx: &egui::Context) {
+    let mut visuals = egui::Visuals::light();
     visuals.panel_fill = Color32::TRANSPARENT;
-    visuals.window_fill = GEMINI_CAPSULE;
+    visuals.window_fill = Color32::WHITE;
     visuals.extreme_bg_color = GEMINI_INPUT_BG;
     visuals.faint_bg_color = GEMINI_CHIP;
     visuals.override_text_color = Some(GEMINI_TEXT);
-    visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(92, 128, 210, 140);
+    visuals.selection.bg_fill = Color32::from_rgb(219, 234, 254);
     visuals.selection.stroke = Stroke::new(1.0_f32, GEMINI_BLUE);
 
-    // 关键：weak_bg_fill 决定了 egui 禁用控件时的淡出目标色，必须设为深靛色防止变灰发白
-    visuals.widgets.noninteractive.bg_fill = GEMINI_CAPSULE;
-    visuals.widgets.noninteractive.weak_bg_fill = Color32::from_rgb(20, 23, 40);
+    // 禁用控件时的淡出目标色与白天浅瓷背景协调一致
+    visuals.widgets.noninteractive.bg_fill = Color32::WHITE;
+    visuals.widgets.noninteractive.weak_bg_fill = Color32::from_rgb(241, 245, 249);
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, GEMINI_TEXT);
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, GEMINI_BORDER);
 
@@ -2380,14 +2271,14 @@ fn configure_gemini_style(ctx: &egui::Context) {
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, GEMINI_BORDER);
     visuals.widgets.inactive.corner_radius = CornerRadius::same(10);
 
-    visuals.widgets.hovered.bg_fill = Color32::from_rgba_unmultiplied(58, 66, 108, 195);
-    visuals.widgets.hovered.weak_bg_fill = Color32::from_rgba_unmultiplied(58, 66, 108, 195);
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(232, 240, 254);
+    visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(232, 240, 254);
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, GEMINI_TEXT);
     visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, GEMINI_BLUE);
     visuals.widgets.hovered.corner_radius = CornerRadius::same(10);
 
-    visuals.widgets.active.bg_fill = Color32::from_rgba_unmultiplied(74, 86, 140, 220);
-    visuals.widgets.active.weak_bg_fill = Color32::from_rgba_unmultiplied(74, 86, 140, 220);
+    visuals.widgets.active.bg_fill = Color32::from_rgb(219, 234, 254);
+    visuals.widgets.active.weak_bg_fill = Color32::from_rgb(219, 234, 254);
     visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, GEMINI_TEXT);
     visuals.widgets.active.bg_stroke = Stroke::new(1.5_f32, GEMINI_BLUE);
     visuals.widgets.active.corner_radius = CornerRadius::same(10);
@@ -2400,9 +2291,8 @@ fn configure_gemini_style(ctx: &egui::Context) {
     style.spacing.item_spacing = Vec2::new(8.0, 6.0);
     style.spacing.button_padding = Vec2::new(11.0, 5.0);
 
-    // 关键修复：Windows 10 默认是浅色系统主题，必须同时锁定 Theme::Dark 并覆写 Light/Dark 两套样式，
-    // 彻底杜绝系统浅色模式把 TextEdit 刷成刺眼纯白框！
-    ctx.set_theme(egui::Theme::Dark);
-    ctx.set_style_of(egui::Theme::Dark, style.clone());
-    ctx.set_style_of(egui::Theme::Light, style);
+    // 锁定明亮白天主题并同时覆写 Light / Dark，确保无论系统深浅模式都保持纯净大气的白天界面
+    ctx.set_theme(egui::Theme::Light);
+    ctx.set_style_of(egui::Theme::Light, style.clone());
+    ctx.set_style_of(egui::Theme::Dark, style);
 }

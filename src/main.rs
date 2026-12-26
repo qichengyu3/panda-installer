@@ -12,13 +12,6 @@ use eframe::egui_wgpu;
 use model::WindowState;
 use std::sync::Arc;
 
-#[derive(Debug, Clone, Copy)]
-struct RenderPlan {
-    use_wgpu: bool,
-    has_hardware_gpu: bool,
-    use_acrylic_glass: bool,
-}
-
 fn main() {
     install_panic_handler();
 
@@ -32,11 +25,9 @@ fn main() {
     }
 }
 
-/// 启动前 2ms 探测本机显卡与 Windows 版本：
-/// - Win11 22H2+ 且存在硬件显卡 -> wgpu (DX12) + 原生透明 Acrylic 毛玻璃
-/// - Win10 或未装显卡驱动的新机（仅有 DX12 WARP 软渲染）-> wgpu (DX12 WARP) + 不透明高对比界面（零拖动卡顿、零透明伪影）
-/// - 极老精简系统无任何 wgpu 适配器 -> 自动切换 OpenGL (glow) 渲染器
-fn detect_render_plan(force_warp: bool) -> RenderPlan {
+/// 启动前 2ms 探测本机是否存在可用 wgpu 适配器（含 DX12 硬件、Vulkan 及系统内置 DX12 WARP 软渲染）；
+/// 若极端老旧系统无任何 wgpu 适配器，则自动切换 OpenGL (glow) 渲染器。
+fn has_usable_wgpu_adapter(force_warp: bool) -> bool {
     let backends = wgpu::Backends::DX12 | wgpu::Backends::VULKAN | wgpu::Backends::GL;
     let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
         backends,
@@ -50,33 +41,12 @@ fn detect_render_plan(force_warp: bool) -> RenderPlan {
     });
     let adapters = instance.enumerate_adapters(backends);
 
-    let has_any_wgpu = if force_warp {
+    if force_warp {
         adapters
             .iter()
             .any(|a| a.get_info().device_type == wgpu::DeviceType::Cpu)
     } else {
         !adapters.is_empty()
-    };
-
-    let has_hardware_gpu = !force_warp
-        && adapters.iter().any(|a| {
-            matches!(
-                a.get_info().device_type,
-                wgpu::DeviceType::DiscreteGpu
-                    | wgpu::DeviceType::IntegratedGpu
-                    | wgpu::DeviceType::VirtualGpu
-            )
-        });
-
-    #[cfg(target_os = "windows")]
-    let win11_acrylic_ok = model::win_pos::supports_win11_native_acrylic();
-    #[cfg(not(target_os = "windows"))]
-    let win11_acrylic_ok = false;
-
-    RenderPlan {
-        use_wgpu: has_any_wgpu,
-        has_hardware_gpu,
-        use_acrylic_glass: has_any_wgpu && has_hardware_gpu && win11_acrylic_ok,
     }
 }
 
@@ -105,12 +75,12 @@ fn run_app() -> eframe::Result<()> {
     };
 
     let force_warp = std::env::var("PANDA_FORCE_WARP").is_ok();
-    let plan = detect_render_plan(force_warp);
+    let use_wgpu = has_usable_wgpu_adapter(force_warp);
 
     let viewport = egui::ViewportBuilder::default()
         .with_title(title.clone())
         .with_icon(icon::panda_window_icon())
-        .with_transparent(plan.use_acrylic_glass)
+        .with_transparent(false)
         .with_inner_size([init_w, init_h])
         .with_min_inner_size([680.0, 460.0]);
 
@@ -192,7 +162,7 @@ fn run_app() -> eframe::Result<()> {
 
     let options = eframe::NativeOptions {
         viewport,
-        renderer: if plan.use_wgpu {
+        renderer: if use_wgpu {
             eframe::Renderer::Wgpu
         } else {
             eframe::Renderer::Glow
@@ -205,9 +175,6 @@ fn run_app() -> eframe::Result<()> {
         ..Default::default()
     };
 
-    let use_acrylic = plan.use_acrylic_glass;
-    let is_software_render = !plan.has_hardware_gpu;
-
     eframe::run_native(
         "熊猫装机盒",
         options,
@@ -218,8 +185,6 @@ fn run_app() -> eframe::Result<()> {
                 window_state_path,
                 init_zoom,
                 restore_phys_pos,
-                use_acrylic,
-                is_software_render,
             )))
         }),
     )

@@ -398,14 +398,6 @@ pub mod win_pos {
         ) -> i32;
     }
 
-    #[repr(C)]
-    struct Margins {
-        cx_left_width: i32,
-        cx_right_width: i32,
-        cy_top_height: i32,
-        cy_bottom_height: i32,
-    }
-
     #[link(name = "kernel32")]
     extern "system" {
         fn GetCurrentProcessId() -> u32;
@@ -437,7 +429,6 @@ pub mod win_pos {
 
     #[link(name = "dwmapi")]
     extern "system" {
-        fn DwmExtendFrameIntoClientArea(hwnd: *mut c_void, p_mar_inset: *const Margins) -> i32;
         fn DwmSetWindowAttribute(
             hwnd: *mut c_void,
             dw_attribute: u32,
@@ -474,11 +465,6 @@ pub mod win_pos {
                 0
             }
         }
-    }
-
-    /// 是否支持 Windows 11 22H2+ 原生无卡顿 Acrylic 系统材质（build >= 22621）
-    pub fn supports_win11_native_acrylic() -> bool {
-        windows_build_number() >= 22621
     }
 
     /// 判断指定盘符（如 "D:\\"）是否为本机存在的固定硬盘分区
@@ -606,19 +592,16 @@ pub mod win_pos {
         }
     }
 
-    /// 按 Windows 10 / Windows 11 版本自适应应用暗色标题栏与原生 Acrylic 毛玻璃
-    /// - Win11 22H2+ (enable_acrylic=true)：暗色标题栏 + 深靛蓝标题色 + 原生圆角 + 原生无卡顿 Acrylic 毛玻璃
-    /// - Win10 全版本 (1809~22H2) / 软件渲染模式：暗色标题栏（兼容 attr 20 与旧版 Win10 attr 19），
-    ///   不启用会导致 Win10 拖动掉帧的旧版 SetWindowCompositionAttribute(4)，保证 60fps 丝滑
-    pub fn apply_gemini_frosted_glass(hwnd_val: isize, enable_acrylic: bool) -> bool {
+    /// 为 Windows 10 / 11 应用清爽明亮的白天原生标题栏与 Win11 原生圆角
+    pub fn apply_daylight_window_chrome(hwnd_val: isize) -> bool {
         let hwnd = hwnd_val as *mut c_void;
         if hwnd.is_null() {
             return false;
         }
         let build = windows_build_number();
         unsafe {
-            // 暗色标题栏：Win10 20H1+ & Win11 使用 attr 20；Win10 1809/1903/1909 自动回退 attr 19
-            let dark_mode: u32 = 1;
+            // 强制启用浅色标题栏（即使系统处于深色模式，也与白天界面保持一体大气）
+            let dark_mode: u32 = 0;
             let hr_dark = DwmSetWindowAttribute(
                 hwnd,
                 20,
@@ -634,7 +617,7 @@ pub mod win_pos {
                 );
             }
 
-            // Windows 11 (build >= 22000) 专属：原生圆角 + 与顶栏融合的深靛蓝标题栏与边框色
+            // Windows 11 (build >= 22000)：原生圆角 + 纯白瓷色标题栏融合顶栏 + 深墨标题字
             if build >= 22000 {
                 let corner_round: u32 = 2; // DWMWCP_ROUND
                 let _ = DwmSetWindowAttribute(
@@ -644,8 +627,8 @@ pub mod win_pos {
                     std::mem::size_of::<u32>() as u32,
                 );
 
-                // DWMWA_CAPTION_COLOR = 35（COLORREF 0x00BBGGRR = RGB #161824）
-                let caption_color: u32 = 0x0024_1816;
+                // DWMWA_CAPTION_COLOR = 35（COLORREF 0x00BBGGRR = RGB #FFFFFF）
+                let caption_color: u32 = 0x00FF_FFFF;
                 let _ = DwmSetWindowAttribute(
                     hwnd,
                     35,
@@ -653,31 +636,21 @@ pub mod win_pos {
                     std::mem::size_of::<u32>() as u32,
                 );
 
-                // DWMWA_BORDER_COLOR = 34
-                let border_color: u32 = 0x0046_322C;
+                // DWMWA_TEXT_COLOR = 36（COLORREF = RGB #0F172A）
+                let text_color: u32 = 0x002A_170F;
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    36,
+                    &text_color as *const u32 as *const c_void,
+                    std::mem::size_of::<u32>() as u32,
+                );
+
+                // DWMWA_BORDER_COLOR = 34（柔和淡灰边 #CBD5E1）
+                let border_color: u32 = 0x00E1_D5CB;
                 let _ = DwmSetWindowAttribute(
                     hwnd,
                     34,
                     &border_color as *const u32 as *const c_void,
-                    std::mem::size_of::<u32>() as u32,
-                );
-            }
-
-            // 仅在 Win11 22H2+ 且启用透明硬件加速时开启原生 Acrylic，避免 Win10/WARP 拖动卡顿或黑框
-            if enable_acrylic && build >= 22621 {
-                let margins = Margins {
-                    cx_left_width: -1,
-                    cx_right_width: -1,
-                    cy_top_height: -1,
-                    cy_bottom_height: -1,
-                };
-                let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
-
-                let backdrop_acrylic: u32 = 3; // DWMSBT_TRANSIENTWINDOW (Acrylic)
-                let _ = DwmSetWindowAttribute(
-                    hwnd,
-                    38,
-                    &backdrop_acrylic as *const u32 as *const c_void,
                     std::mem::size_of::<u32>() as u32,
                 );
             }
