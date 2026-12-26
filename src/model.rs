@@ -485,8 +485,17 @@ pub mod win_pos {
         fn CoTaskMemFree(pv: *mut c_void);
     }
 
+    #[repr(C)]
+    struct Margins {
+        cx_left_width: i32,
+        cx_right_width: i32,
+        cy_top_height: i32,
+        cy_bottom_height: i32,
+    }
+
     #[link(name = "dwmapi")]
     extern "system" {
+        fn DwmExtendFrameIntoClientArea(hwnd: *mut c_void, p_mar_inset: *const Margins) -> i32;
         fn DwmSetWindowAttribute(
             hwnd: *mut c_void,
             dw_attribute: u32,
@@ -523,6 +532,11 @@ pub mod win_pos {
                 0
             }
         }
+    }
+
+    /// 是否支持 Windows 11 22H2+ 原生无卡顿 Light Acrylic 透明毛玻璃（build >= 22621）
+    pub fn supports_win11_native_acrylic() -> bool {
+        windows_build_number() >= 22621
     }
 
     /// 判断指定盘符（如 "D:\\"）是否为本机存在的固定硬盘分区
@@ -650,15 +664,17 @@ pub mod win_pos {
         }
     }
 
-    /// 为 Windows 10 / 11 应用清爽明亮的白天原生标题栏与 Win11 原生圆角
-    pub fn apply_daylight_window_chrome(hwnd_val: isize) -> bool {
+    /// 为 Windows 10 / 11 应用明亮白天原生标题栏、Win11 原生圆角与可选的原生浅色透明毛玻璃（Light Acrylic）
+    /// - Win11 22H2+ 且启用透明硬件加速：浅色 Acrylic 透明磨砂玻璃贯通标题栏与窗口主体（零拖动卡顿）
+    /// - Win10 或无独显/核显驱动（WARP）：回退为纯净白底不透明标题栏，避免黑框与拖动掉帧
+    pub fn apply_daylight_window_chrome(hwnd_val: isize, enable_acrylic: bool) -> bool {
         let hwnd = hwnd_val as *mut c_void;
         if hwnd.is_null() {
             return false;
         }
         let build = windows_build_number();
         unsafe {
-            // 强制启用浅色标题栏（即使系统处于深色模式，也与白天界面保持一体大气）
+            // 强制启用浅色模式（确保 Win11 Acrylic 为通透浅白磨砂而非暗黑烟熏）
             let dark_mode: u32 = 0;
             let hr_dark = DwmSetWindowAttribute(
                 hwnd,
@@ -675,7 +691,6 @@ pub mod win_pos {
                 );
             }
 
-            // Windows 11 (build >= 22000)：原生圆角 + 纯白瓷色标题栏融合顶栏 + 深墨标题字
             if build >= 22000 {
                 let corner_round: u32 = 2; // DWMWCP_ROUND
                 let _ = DwmSetWindowAttribute(
@@ -685,17 +700,8 @@ pub mod win_pos {
                     std::mem::size_of::<u32>() as u32,
                 );
 
-                // DWMWA_CAPTION_COLOR = 35（COLORREF 0x00BBGGRR = RGB #FFFFFF）
-                let caption_color: u32 = 0x00FF_FFFF;
-                let _ = DwmSetWindowAttribute(
-                    hwnd,
-                    35,
-                    &caption_color as *const u32 as *const c_void,
-                    std::mem::size_of::<u32>() as u32,
-                );
-
-                // DWMWA_TEXT_COLOR = 36（COLORREF = RGB #0F172A）
-                let text_color: u32 = 0x002A_170F;
+                // DWMWA_TEXT_COLOR = 36（深墨标题字，在透明玻璃与白底上都清晰锐利）
+                let text_color: u32 = 0x0022_1814;
                 let _ = DwmSetWindowAttribute(
                     hwnd,
                     36,
@@ -703,14 +709,42 @@ pub mod win_pos {
                     std::mem::size_of::<u32>() as u32,
                 );
 
-                // DWMWA_BORDER_COLOR = 34（柔和淡灰边 #CBD5E1）
-                let border_color: u32 = 0x00E1_D5CB;
+                // DWMWA_BORDER_COLOR = 34（柔和透亮玻璃细边）
+                let border_color: u32 = 0x00EB_E5DF;
                 let _ = DwmSetWindowAttribute(
                     hwnd,
                     34,
                     &border_color as *const u32 as *const c_void,
                     std::mem::size_of::<u32>() as u32,
                 );
+
+                if enable_acrylic && build >= 22621 {
+                    // 仅在启用 Acrylic 时延展透明玻璃至整个客户区，且不覆写不透明标题色，让玻璃贯通整窗
+                    let margins = Margins {
+                        cx_left_width: -1,
+                        cx_right_width: -1,
+                        cy_top_height: -1,
+                        cy_bottom_height: -1,
+                    };
+                    let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+
+                    let backdrop_acrylic: u32 = 3; // DWMSBT_TRANSIENTWINDOW (Light Acrylic 磨砂玻璃)
+                    let _ = DwmSetWindowAttribute(
+                        hwnd,
+                        38,
+                        &backdrop_acrylic as *const u32 as *const c_void,
+                        std::mem::size_of::<u32>() as u32,
+                    );
+                } else {
+                    // 非玻璃模式：纯白标题栏融合顶栏
+                    let caption_color: u32 = 0x00FF_FFFF;
+                    let _ = DwmSetWindowAttribute(
+                        hwnd,
+                        35,
+                        &caption_color as *const u32 as *const c_void,
+                        std::mem::size_of::<u32>() as u32,
+                    );
+                }
             }
             true
         }

@@ -2,7 +2,7 @@
 
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](./LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Windows_10_%7C_11-0078D6.svg)](https://github.com/qichengyu3/panda-installer/releases)
-[![Release](https://img.shields.io/badge/Release-v0.7.5-60A5FA.svg)](https://github.com/qichengyu3/panda-installer/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v0.7.6-60A5FA.svg)](https://github.com/qichengyu3/panda-installer/releases/latest)
 [![Rust](https://img.shields.io/badge/Built_with-Rust_%2B_egui_%2B_wgpu-orange.svg)](https://www.rust-lang.org/)
 
 > **重装电脑不再一个个点安装！** 原生 Rust 编写的 Windows 10 / 11 纯离线一键软件安装器 —— 单文件零依赖、不依赖 WebView2、不依赖 VC++ 运行库、没装显卡驱动的新装系统也能秒开。
@@ -12,14 +12,14 @@
 ## 📦 最新版本说明与安装包下载
 
 ### 🔽 直接下载
-👉 **[前往 Releases 下载最新版：熊猫装机盒-v0.7.5.exe](https://github.com/qichengyu3/panda-installer/releases/latest)**
+👉 **[前往 Releases 下载最新版：熊猫装机盒-v0.7.6.exe](https://github.com/qichengyu3/panda-installer/releases/latest)**
 
 - **单文件便携运行**（仅 ~12.6 MB，静态链接 `+crt-static`，开箱即用无需安装运行库）
 - **适用系统**：Windows 10（1809–22H2）& Windows 11（全版本，含未装独显/核显驱动的全新系统）
 
-### 📝 v0.7.5 版本更新说明
-- **☀️ 极简纯白浅蓝·浅红双色设计**：
-  - 全窗纯白通透留白 + 顶部一体化导航与 `全部 / 可安装 / 已安装` 筛选条 + 右上角浅红独立「本地软件提取」大弹窗 + 底部播放器风格悬浮操作条；
+### 📝 v0.7.6 版本更新说明
+- **❄️ 浅白透明磨砂玻璃 + 浅蓝·浅红双色设计**：
+  - Win11 22H2+ 开启硬件加速原生浅色 **Light Acrylic** 透明磨砂玻璃（贯通标题栏、超透背景与悬浮磨砂卡片），Win10 与无显卡驱动新机自动回退纯净白底零卡顿；
   - 全部按钮与状态标签统一收束为**浅蓝色（`#60A5FA`）**与**浅红色（`#F87180`）**双主色调，克制干净、层次分明，待机 CPU 零占用。
 - **🚀 双通道混合多线程加速引擎**：
   - ZIP 绿色包开启 **1~4 线程并发解压**（默认 2 线程，顶部胶囊一键切换），配合 512 KB 写缓冲；
@@ -62,7 +62,7 @@
 
 ```text
 任意目录/
-├── 熊猫装机盒-v0.7.5.exe     # 本软件单文件主程序
+├── 熊猫装机盒-v0.7.6.exe     # 本软件单文件主程序
 ├── packages/                 # 放入你的 .exe / .msi / .zip 安装包（可建子文件夹分类）
 └── apps.toml                 # 可选：更改设置或退出时自动保存，记住自定义静默参数与并发数
 ```

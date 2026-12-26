@@ -25,9 +25,17 @@ fn main() {
     }
 }
 
-/// 启动前快速探测本机是否存在可用 DX12/Vulkan wgpu 适配器（含系统内置 DX12 WARP 软渲染）；
-/// 跳过缓慢的 ANGLE/GL 枚举，显著加快冷启动与退出释放速度。
-fn has_usable_wgpu_adapter(force_warp: bool) -> bool {
+#[derive(Debug, Clone, Copy)]
+struct RenderPlan {
+    use_wgpu: bool,
+    use_acrylic_glass: bool,
+}
+
+/// 启动前快速探测本机 DX12/Vulkan 显卡与 Windows 版本：
+/// - Win11 22H2+ 且具备硬件显卡 -> wgpu (DX12) + 原生浅色透明磨砂玻璃（Light Acrylic）
+/// - Win10 或未装显卡驱动（DX12 WARP 软渲染）-> 稳定纯白不透明渲染（零黑框、零拖动掉帧）
+/// - 极老精简系统无 wgpu 适配器 -> 自动回退 OpenGL (glow)
+fn detect_render_plan(force_warp: bool) -> RenderPlan {
     let backends = wgpu::Backends::DX12 | wgpu::Backends::VULKAN;
     let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
         backends,
@@ -41,12 +49,32 @@ fn has_usable_wgpu_adapter(force_warp: bool) -> bool {
     });
     let adapters = instance.enumerate_adapters(backends);
 
-    if force_warp {
+    let use_wgpu = if force_warp {
         adapters
             .iter()
             .any(|a| a.get_info().device_type == wgpu::DeviceType::Cpu)
     } else {
         !adapters.is_empty()
+    };
+
+    let has_hardware_gpu = !force_warp
+        && adapters.iter().any(|a| {
+            matches!(
+                a.get_info().device_type,
+                wgpu::DeviceType::DiscreteGpu
+                    | wgpu::DeviceType::IntegratedGpu
+                    | wgpu::DeviceType::VirtualGpu
+            )
+        });
+
+    #[cfg(target_os = "windows")]
+    let win11_acrylic_ok = model::win_pos::supports_win11_native_acrylic();
+    #[cfg(not(target_os = "windows"))]
+    let win11_acrylic_ok = false;
+
+    RenderPlan {
+        use_wgpu,
+        use_acrylic_glass: use_wgpu && has_hardware_gpu && win11_acrylic_ok,
     }
 }
 
@@ -75,12 +103,12 @@ fn run_app() -> eframe::Result<()> {
     };
 
     let force_warp = std::env::var("PANDA_FORCE_WARP").is_ok();
-    let use_wgpu = has_usable_wgpu_adapter(force_warp);
+    let plan = detect_render_plan(force_warp);
 
     let viewport = egui::ViewportBuilder::default()
         .with_title(title.clone())
         .with_icon(icon::panda_window_icon())
-        .with_transparent(false)
+        .with_transparent(plan.use_acrylic_glass)
         .with_inner_size([init_w, init_h])
         .with_min_inner_size([680.0, 460.0]);
 
@@ -162,7 +190,7 @@ fn run_app() -> eframe::Result<()> {
 
     let options = eframe::NativeOptions {
         viewport,
-        renderer: if use_wgpu {
+        renderer: if plan.use_wgpu {
             eframe::Renderer::Wgpu
         } else {
             eframe::Renderer::Glow
@@ -175,6 +203,7 @@ fn run_app() -> eframe::Result<()> {
         ..Default::default()
     };
 
+    let use_acrylic_glass = plan.use_acrylic_glass;
     eframe::run_native(
         "熊猫装机盒",
         options,
@@ -185,6 +214,7 @@ fn run_app() -> eframe::Result<()> {
                 window_state_path,
                 init_zoom,
                 restore_phys_pos,
+                use_acrylic_glass,
             )))
         }),
     )
