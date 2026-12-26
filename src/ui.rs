@@ -310,9 +310,9 @@ impl InstallerApp {
         });
     }
 
-    /// 静默自动持久化配置（无需手动点保存；若仍在初始扫描中则跳过以免覆盖旧配置）
+    /// 静默自动持久化配置（无需手动点保存；若仍在初始扫描中或列表为空则跳过以免覆盖旧配置）
     fn auto_save_config(&self) {
-        if self.pkg_scan_rx.is_some() {
+        if self.pkg_scan_rx.is_some() || self.items.is_empty() {
             return;
         }
         let cfg_path = config_path_for_packages_dir(&self.packages_dir);
@@ -333,9 +333,11 @@ impl InstallerApp {
             dlg = dlg.set_directory(start_dir);
         }
         if let Some(dir) = dlg.pick_folder() {
-            self.install_dir = dir.display().to_string();
+            let new_dir = dir.display().to_string();
+            self.install_dir = new_dir.clone();
             self.auto_save_config();
             self.refresh_disk_free(true);
+            self.toast_msg = Some(format!("安装目录已更改为 {}", new_dir));
             self.trigger_packages_scan(false);
         }
     }
@@ -908,7 +910,7 @@ impl InstallerApp {
                 }
             });
 
-            // 最右侧：仅保留「切换目录」与「重新扫描」
+            // 最右侧：仅保留「更改安装目录」与「重新扫描」
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_enabled_ui(!is_busy, |ui| {
                     let rescan_tip = if self.active_tab == ActiveTab::InstallList {
@@ -927,20 +929,14 @@ impl InstallerApp {
                         }
                     }
                     ui.add_space(4.0);
-                    if subtle_text_btn(ui, "切换目录")
+                    if subtle_text_btn(ui, "更改安装目录")
                         .on_hover_text(format!(
-                            "切换软件包所在目录\n当前：{}",
-                            self.packages_dir.display()
+                            "更改软件默认安装位置\n当前：{}",
+                            self.install_dir
                         ))
                         .clicked()
                     {
-                        if let Some(dir) = rfd::FileDialog::new()
-                            .set_directory(&self.packages_dir)
-                            .pick_folder()
-                        {
-                            self.packages_dir = dir;
-                            self.rescan_packages();
-                        }
+                        self.pick_install_dir();
                     }
                 });
             });
