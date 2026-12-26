@@ -283,6 +283,20 @@ where
         }
     }
 
+    // 收集已扫描到的原安装包规范名，用于提醒快捷方式项「已有原安装包，优先提取原包」
+    let installer_norm_names: Vec<String> = results
+        .iter()
+        .filter(|c| c.kind.is_direct_installer())
+        .map(|c| {
+            crate::model::install_subdir_name(&c.name)
+                .to_ascii_lowercase()
+                .chars()
+                .filter(|ch| ch.is_ascii_alphanumeric())
+                .collect::<String>()
+        })
+        .filter(|s| s.len() >= 3)
+        .collect();
+
     // 2. 扫描桌面快捷方式 (.lnk) 对应的真实软件程序
     if include_shortcuts {
         on_progress(0.20, "正在解析桌面快捷方式 (.lnk)...".to_string());
@@ -352,8 +366,20 @@ where
                     p_low.contains("\\program files")
                 };
 
-                let warning = if capped {
-                    Some("目录超过 1.2 GB，建议改用官方原安装包".to_string())
+                let sc_norm: String = crate::model::install_subdir_name(&sc.name)
+                    .to_ascii_lowercase()
+                    .chars()
+                    .filter(|ch| ch.is_ascii_alphanumeric())
+                    .collect();
+                let has_direct_installer = sc_norm.len() >= 3
+                    && installer_norm_names
+                        .iter()
+                        .any(|ins| ins.contains(&sc_norm) || sc_norm.contains(ins.as_str()));
+
+                let warning = if has_direct_installer {
+                    Some("已有原安装包，建议优先提取原包（体积更小更稳）".to_string())
+                } else if size_bytes >= cap_bytes {
+                    Some("目录超过 1.2 GB，打包耗时稍长".to_string())
                 } else if in_program_files {
                     Some("位于 Program Files，若依赖系统服务/注册表建议用原安装包".to_string())
                 } else if size_bytes > 500 * 1024 * 1024 {
@@ -483,6 +509,38 @@ pub fn start_extract_queue(
                 status: ExtractStatus::Extracting,
             });
 
+            // 提取前先校验 packages 目标盘剩余空间，防止把 U 盘或系统盘写爆
+            #[cfg(target_os = "windows")]
+            if let Some((avail, _)) = crate::model::win_pos::disk_space_for_path(&dest_dir) {
+                let needed = item
+                    .size_bytes
+                    .min(MAX_PACK_DIR_BYTES)
+                    .saturating_add(64 * 1024 * 1024);
+                let is_same_drive_move = move_installers
+                    && item.kind.is_direct_installer()
+                    && item
+                        .source_path
+                        .to_string_lossy()
+                        .get(..2)
+                        .zip(dest_dir.to_string_lossy().get(..2))
+                        .is_some_and(|(a, b)| a.ends_with(':') && a.eq_ignore_ascii_case(b));
+                if !is_same_drive_move && avail < needed {
+                    let msg = format!(
+                        "目标盘空间不足：当前仅剩 {}，提取 [{}] 预计需要 {}",
+                        crate::model::format_bytes_human(avail),
+                        item.name,
+                        crate::model::format_bytes_human(needed)
+                    );
+                    failed += 1;
+                    send_log(&tx, format!("[{}] 提取失败: {}", item.name, msg));
+                    let _ = tx.send(ExtractEvent::Status {
+                        id: item.id,
+                        status: ExtractStatus::Failed(msg),
+                    });
+                    continue;
+                }
+            }
+
             let out_name = item.output_filename();
             let dest_path = dest_dir.join(&out_name);
             // 原子写入保护：先写入 .part 临时文件，全部完成后再重命名，防止中断留下损坏包
@@ -511,11 +569,7 @@ pub fn start_extract_queue(
                     &stop_flag,
                     &tx,
                 )
-                .and_then(|()| {
-                    let _ = fs::remove_file(&dest_path);
-                    fs::rename(&part_path, &dest_path)
-                        .map_err(|e| format!("完成重命名失败: {}", e))
-                }),
+                .and_then(|()| replace_file_safely(&part_path, &dest_path)),
                 DesktopSourceKind::ShortcutSingleExe => pack_single_exe_to_zip(
                     &item.source_path,
                     &part_path,
@@ -523,11 +577,7 @@ pub fn start_extract_queue(
                     &stop_flag,
                     &tx,
                 )
-                .and_then(|()| {
-                    let _ = fs::remove_file(&dest_path);
-                    fs::rename(&part_path, &dest_path)
-                        .map_err(|e| format!("完成重命名失败: {}", e))
-                }),
+                .and_then(|()| replace_file_safely(&part_path, &dest_path)),
             };
 
             match res {
@@ -651,13 +701,34 @@ fn extract_installer_file(
     drop(writer);
     drop(reader);
 
-    let _ = fs::remove_file(final_dest);
-    fs::rename(part_dest, final_dest).map_err(|e| format!("原子落盘重命名失败: {}", e))?;
+    replace_file_safely(part_dest, final_dest)?;
 
     if move_file {
         fs::remove_file(src).map_err(|e| format!("已复制到软件包，但删除原文件失败: {}", e))?;
     }
     Ok(())
+}
+
+/// 安全替换目标文件（带短重试，避免杀软/资源管理器瞬时占用导致重命名失败）
+fn replace_file_safely(part_path: &Path, final_dest: &Path) -> Result<(), String> {
+    if fs::rename(part_path, final_dest).is_ok() {
+        return Ok(());
+    }
+    for attempt in 0..3 {
+        if final_dest.exists() {
+            let _ = fs::remove_file(final_dest);
+        }
+        match fs::rename(part_path, final_dest) {
+            Ok(()) => return Ok(()),
+            Err(e) if attempt == 2 => {
+                return Err(format!("原子落盘重命名失败: {}", e));
+            }
+            Err(_) => {
+                thread::sleep(std::time::Duration::from_millis(120));
+            }
+        }
+    }
+    Err("原子落盘重命名失败".to_string())
 }
 
 fn pack_single_exe_to_zip(
@@ -733,6 +804,9 @@ fn pack_single_exe_to_zip(
     Ok(())
 }
 
+/// 单个桌面快捷方式目录打包体积安全熔断上限（6 GiB），允许 DevEco 等大型 IDE 正常打包，同时防止 76 GB 游戏库撑爆磁盘
+const MAX_PACK_DIR_BYTES: u64 = 6 * 1024 * 1024 * 1024;
+
 fn pack_dir_to_zip(
     app_dir: &Path,
     main_exe_rel: &str,
@@ -764,7 +838,7 @@ fn pack_dir_to_zip(
     let store_opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
     let deflate_opts = SimpleFileOptions::default()
         .compression_method(CompressionMethod::Deflated)
-        .compression_level(Some(1));
+        .compression_level(Some(6));
 
     // 写入主程序入口相对路径标记，方便重装解压时 100% 精准建桌面快捷方式
     zip_writer
@@ -780,16 +854,24 @@ fn pack_dir_to_zip(
     let mut processed_bytes = 0u64;
     let total_est = estimated_total_bytes.max(1);
     let mut last_report = std::time::Instant::now();
+    let dest_zip_parent = dest_zip.parent();
 
     while let Some(dir) = stack.pop() {
         if stop_flag.load(Ordering::SeqCst) {
             return Err("__STOPPED__".to_string());
+        }
+        // 防止递归打包：若目标 packages 目录恰好位于被打包目录内，直接跳过
+        if dest_zip_parent.is_some_and(|p| p == dir) {
+            continue;
         }
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
         };
         for entry in entries.flatten() {
             let path = entry.path();
+            if path == dest_zip {
+                continue;
+            }
             if entry
                 .file_type()
                 .map(|t| t.is_symlink())
@@ -805,7 +887,8 @@ fn pack_dir_to_zip(
                 stack.push(path);
                 continue;
             }
-            if should_skip_junk_file(&file_name) {
+            if should_skip_junk_file(&file_name) || file_name.to_ascii_lowercase().ends_with(".part")
+            {
                 continue;
             }
 
@@ -853,10 +936,16 @@ fn pack_dir_to_zip(
                 match f.read(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => {
+                        processed_bytes = processed_bytes.saturating_add(n as u64);
+                        if processed_bytes > MAX_PACK_DIR_BYTES {
+                            return Err(format!(
+                                "目录体积超过 6 GB 安全上限（{} 可能含游戏库/影音或非本体大文件），已自动熔断保护磁盘；请改用官方安装包",
+                                dir_name
+                            ));
+                        }
                         zip_writer
                             .write_all(&buf[..n])
                             .map_err(|e| format!("写入 ZIP 数据失败: {}", e))?;
-                        processed_bytes += n as u64;
                         if last_report.elapsed().as_millis() >= 80 {
                             let frac = (processed_bytes as f32 / total_est as f32).clamp(0.0, 0.99);
                             let _ = tx.send(ExtractEvent::Progress {
@@ -1166,6 +1255,43 @@ fn should_skip_cache_dir(dir_name: &str) -> bool {
             | "downloads"
             | "backup"
             | "backups"
+            // 游戏平台库 / 已下载游戏本体 / 创意工坊 / 着色器与影音大目录（绝不把几十 GB 游戏打进安装包）
+            | "steamapps"
+            | "depotcache"
+            | "appcache"
+            | "workshop"
+            | "downloading"
+            | "package"
+            | "htmlcache"
+            | "webcache"
+            | "cefcache"
+            | "wegameapps"
+            | "rail_apps"
+            | "epic games"
+            | "games"
+            | "game"
+            | "mods"
+            | "saves"
+            | "savedgames"
+            | "replays"
+            | "recordings"
+            | "screenshots"
+            | "nv_cache"
+            | "dx_cache"
+            | "media cache"
+            | "media cache files"
+            | "peak files"
+            | "virtual machines"
+            | "vms"
+            // AI 本地大模型权重与开发巨型缓存目录
+            | "models"
+            | "checkpoints"
+            | "huggingface"
+            | "hf_cache"
+            | ".ollama"
+            | ".cache"
+            | ".git"
+            | "__pycache__"
     )
 }
 
@@ -1247,6 +1373,14 @@ mod tests {
         assert!(should_skip_cache_dir("User Data"));
         assert!(should_skip_cache_dir("WeChat Files"));
         assert!(should_skip_cache_dir("GPUCache"));
+        assert!(should_skip_cache_dir("steamapps"));
+        assert!(should_skip_cache_dir("SteamApps"));
+        assert!(should_skip_cache_dir("depotcache"));
+        assert!(should_skip_cache_dir("appcache"));
+        assert!(should_skip_cache_dir("workshop"));
+        assert!(should_skip_cache_dir("downloading"));
+        assert!(should_skip_cache_dir("wegameapps"));
+        assert!(should_skip_cache_dir("Virtual Machines"));
         assert!(!should_skip_cache_dir("bin"));
         assert!(!should_skip_cache_dir("resources"));
     }

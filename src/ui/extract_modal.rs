@@ -516,31 +516,26 @@ impl InstallerApp {
                                     .filter(|i| self.desktop_item_matches_current_filter(i))
                                     .map(|i| i.id.clone())
                                     .collect();
-                                if subtle_text_btn(ui, "全不选").clicked() {
+                                if subtle_text_btn(ui, "全部不选").clicked() {
                                     for i in &mut self.desktop_items {
                                         if visible_ids.contains(&i.id) {
                                             i.selected = false;
                                         }
                                     }
                                 }
-                                if subtle_text_btn(ui, "全选原包").clicked() {
+                                if subtle_text_btn(ui, "未提取").clicked() {
                                     for i in &mut self.desktop_items {
-                                        if visible_ids.contains(&i.id)
-                                            && i.kind.is_direct_installer()
-                                            && !matches!(i.status, ExtractStatus::AlreadyExists)
-                                        {
-                                            i.selected = true;
+                                        if visible_ids.contains(&i.id) {
+                                            i.selected = !matches!(
+                                                i.status,
+                                                ExtractStatus::AlreadyExists | ExtractStatus::Done
+                                            );
                                         }
                                     }
                                 }
-                                if subtle_text_btn(ui, "全选可提").clicked() {
+                                if subtle_text_btn(ui, "全部选择").clicked() {
                                     for i in &mut self.desktop_items {
-                                        if visible_ids.contains(&i.id)
-                                            && !matches!(
-                                                i.status,
-                                                ExtractStatus::AlreadyExists | ExtractStatus::Done
-                                            )
-                                        {
+                                        if visible_ids.contains(&i.id) {
                                             i.selected = true;
                                         }
                                     }

@@ -221,12 +221,12 @@ impl InstallerApp {
             desktop_scan_started_at: None,
             scan_include_installers: true,
             scan_include_shortcuts: true,
-            scan_include_downloads: false,
+            scan_include_downloads: true,
             desktop_filter: DesktopFilter::All,
             desktop_search: String::new(),
             extract_category: "本地软件提取".to_string(),
             move_instead_of_copy: false,
-            fast_pack_store: true,
+            fast_pack_store: false,
             extract_worker: None,
             total_to_extract: 0,
             extracted_count: 0,
@@ -351,16 +351,7 @@ impl InstallerApp {
         let include_shortcuts = self.scan_include_shortcuts;
         let include_downloads = self.scan_include_downloads;
 
-        let existing_names: HashSet<String> = self
-            .items
-            .iter()
-            .filter_map(|it| {
-                it.full_path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .map(|s| s.to_lowercase())
-            })
-            .collect();
+        let packages_dir = self.packages_dir.clone();
 
         let (tx, rx) = mpsc::channel();
         self.desktop_scan_rx = Some(rx);
@@ -372,6 +363,8 @@ impl InstallerApp {
 
         thread::spawn(move || {
             let tx_prog = tx.clone();
+            // 实时从磁盘读取 packages/ 当前真实文件列表，避免用户手动删除软件包后仍按旧内存缓存误判「已有」
+            let existing_names = collect_existing_package_filenames(&packages_dir);
             let list = scan_desktop_candidates(
                 include_installers,
                 include_shortcuts,
@@ -708,6 +701,43 @@ impl InstallerApp {
                                 }
 
                                 self.items = list;
+                                // 同步更新已加载的桌面提取候选状态，防止主界面重扫后弹窗内「已有/可提取」过期
+                                if !self.desktop_items.is_empty() {
+                                    let fresh_names: HashSet<String> = self
+                                        .items
+                                        .iter()
+                                        .filter_map(|it| {
+                                            it.full_path
+                                                .file_name()
+                                                .and_then(|s| s.to_str())
+                                                .map(|s| s.to_lowercase())
+                                        })
+                                        .collect();
+                                    for cand in &mut self.desktop_items {
+                                        let out_low = cand.output_filename().to_lowercase();
+                                        let raw_low = cand
+                                            .source_path
+                                            .file_name()
+                                            .and_then(|s| s.to_str())
+                                            .unwrap_or_default()
+                                            .to_lowercase();
+                                        let exists_now = fresh_names.contains(&out_low)
+                                            || (cand.kind.is_direct_installer()
+                                                && fresh_names.contains(&raw_low));
+                                        if exists_now
+                                            && matches!(cand.status, ExtractStatus::Pending)
+                                        {
+                                            cand.status = ExtractStatus::AlreadyExists;
+                                        } else if !exists_now
+                                            && matches!(
+                                                cand.status,
+                                                ExtractStatus::AlreadyExists | ExtractStatus::Done
+                                            )
+                                        {
+                                            cand.status = ExtractStatus::Pending;
+                                        }
+                                    }
+                                }
                                 self.selected_category = "全部".to_string();
                                 pkg_scan_done = true;
                                 new_logs.push(format!(
@@ -1250,4 +1280,44 @@ impl eframe::App for InstallerApp {
         self.render_completion_modal(ctx);
         self.render_conflict_guard_modal(ctx);
     }
+}
+
+/// 实时从磁盘扫描 `packages/`（根目录 + 一层分类子目录）当前存在的安装包文件名（小写），
+/// 确保用户手动删除本地软件包后，桌面提取「重新扫描」立刻反映最新状态而非旧内存缓存。
+fn collect_existing_package_filenames(packages_dir: &std::path::Path) -> HashSet<String> {
+    let mut names = HashSet::new();
+    let Ok(entries) = std::fs::read_dir(packages_dir) else {
+        return names;
+    };
+    let mut collect_file = |p: &std::path::Path| {
+        if !p.is_file() {
+            return;
+        }
+        let is_pkg = p
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("exe")
+                    || ext.eq_ignore_ascii_case("msi")
+                    || ext.eq_ignore_ascii_case("zip")
+            });
+        if is_pkg {
+            if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
+                names.insert(fname.to_lowercase());
+            }
+        }
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if let Ok(sub_entries) = std::fs::read_dir(&path) {
+                for sub in sub_entries.flatten() {
+                    collect_file(&sub.path());
+                }
+            }
+        } else {
+            collect_file(&path);
+        }
+    }
+    names
 }

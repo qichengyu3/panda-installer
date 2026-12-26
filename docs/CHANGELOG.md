@@ -4,6 +4,17 @@
 
 ---
 
+## v1.0.4（桌面提取全面防呆与磁盘保护）
+
+- **排除游戏库、AI 模型与平台大目录（`src/desktop.rs`）**：`should_skip_cache_dir` 新增跳过 `steamapps`、`depotcache`、`appcache`、`workshop`、`downloading`、`package`、`htmlcache`、`wegameapps`、`rail_apps`、`epic games`、`games`、`mods`、`saves`、`replays`、`recordings`、`virtual machines`、`models`、`checkpoints`、`huggingface`、`.ollama`、`.git` 等目录，彻底防止打包 Steam / 本地 AI 工具时把几十 GB 游戏或大模型权重一并打入 ZIP。
+- **2 GB 单包体积安全熔断（`src/desktop.rs`）**：`pack_dir_to_zip` 增加 `MAX_PACK_DIR_BYTES = 2 GiB` 硬熔断；一旦过滤后目录仍超过 2 GB，立即中止打包、删除 `.part` 半成品并给出明确提示。
+- **提取前目标盘空间预检 + 防递归打包 + 安全原子替换（`src/desktop.rs`）**：逐项提取前预检 `packages/` 所在盘剩余空间（同盘移动自动豁免）；跳过包含输出目录的递归路径与 `.part` 文件；落盘重命名新增 3 次 × 120ms 重试防杀软占锁。
+- **「全选可提」自动跳过超大目录（`src/ui/extract_modal.rs`）**：一键全选自动跳过超过 1.2 GB 的大型目录并弹出 Toast 提示，避免误勾大型客户端/IDE，确需打包时可手动单独勾选。
+- **修复桌面提取重扫仍按旧缓存误判「已有」（`src/ui.rs`）**：桌面扫描改为直接实时读取 `packages/` 磁盘文件列表（含一层分类子目录），并在主界面重扫完成后同步刷新提取弹窗的「已有 / 可提取」状态；手动删除本地软件包后重扫即可立刻恢复为「可提取」。
+- **默认优先提取原安装包 + 省空间高压缩（`src/ui.rs` / `src/desktop.rs`）**：提取弹窗默认开启「含下载目录」、默认定位「原安装包」标签、默认启用「省空间压缩（Deflate 6 级，自动跳过已压缩媒体/归档）」；若桌面/下载已有同名原安装包，对应快捷方式项自动提示优先提取原包。
+
+---
+
 ## v1.0.3（两阶段高稳调度 + Batch 1B 全部落地）
 
 **基线提交**：`a7e0da1`（`feat(v1.0.2): Batch 1A stability fixes, 2MB engine probe, and runner/ui modularization`）
