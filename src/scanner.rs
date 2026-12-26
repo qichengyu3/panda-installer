@@ -150,41 +150,44 @@ where
     items
 }
 
-/// 同名软件去重：同一个软件存在多个包时，优先保留最后修改/添加时间最新的那一个；
-/// 若时间相同，优先版本号更新者。绝不删除用户硬盘文件，仅去重加载列表。
+/// 同名软件去重：同一个软件存在多个包时，优先保留 `.exe` / `.msi` 原安装包（优于 `.zip`）；
+/// 同级别再优先保留最后修改/添加时间最新的那一个，若时间相同优先版本号更新者。绝不删除用户硬盘文件。
 fn deduplicate_scanned_items(items: Vec<AppItem>) -> Vec<AppItem> {
-    let mut best_by_key: HashMap<String, (std::time::SystemTime, AppItem)> = HashMap::new();
+    let mut best_by_key: HashMap<String, (bool, std::time::SystemTime, AppItem)> = HashMap::new();
     for item in items {
         let key = crate::model::canonical_dedup_key(&item.name);
+        let is_exe_or_msi = item.kind != InstallerKind::ZipPortable;
         let mtime = fs::metadata(&item.full_path)
             .and_then(|m| m.modified())
             .unwrap_or(std::time::UNIX_EPOCH);
         match best_by_key.get(&key) {
             None => {
-                best_by_key.insert(key, (mtime, item));
+                best_by_key.insert(key, (is_exe_or_msi, mtime, item));
             }
-            Some((prev_mtime, prev_item)) => {
-                let replace = match mtime.cmp(prev_mtime) {
-                    std::cmp::Ordering::Greater => true,
-                    std::cmp::Ordering::Less => false,
-                    std::cmp::Ordering::Equal => {
-                        match (&item.version, &prev_item.version) {
+            Some((prev_exe_or_msi, prev_mtime, prev_item)) => {
+                let replace = if is_exe_or_msi != *prev_exe_or_msi {
+                    is_exe_or_msi
+                } else {
+                    match mtime.cmp(prev_mtime) {
+                        std::cmp::Ordering::Greater => true,
+                        std::cmp::Ordering::Less => false,
+                        std::cmp::Ordering::Equal => match (&item.version, &prev_item.version) {
                             (Some(v_new), Some(v_old)) => {
                                 crate::model::compare_version_str(v_new, v_old)
                                     == std::cmp::Ordering::Greater
                             }
                             (Some(_), None) => true,
                             _ => false,
-                        }
+                        },
                     }
                 };
                 if replace {
-                    best_by_key.insert(key, (mtime, item));
+                    best_by_key.insert(key, (is_exe_or_msi, mtime, item));
                 }
             }
         }
     }
-    best_by_key.into_values().map(|(_, it)| it).collect()
+    best_by_key.into_values().map(|(_, _, it)| it).collect()
 }
 
 /// 一键为 packages/ 中尚无版本号的文件名补全 -v<版本号>，返回 (成功数, [(旧rel_path, 新rel_path)], 日志)

@@ -473,29 +473,36 @@ where
 }
 
 /// 桌面提取候选列表自动去重：
-/// 同一个软件只加载 1 条——原安装包（PKG）优先于快捷方式（LNK）；同为原安装包时保留最后修改/添加时间最新的那一个。
+/// 同一个软件只加载 1 条——优先级：官方 `.exe`/`.msi` 原安装包 > `.zip` 原包 > 桌面快捷方式（LNK）；
+/// 同级别重复项保留最后修改/添加时间最新的那一个。
 fn deduplicate_desktop_candidates(candidates: Vec<DesktopCandidate>) -> Vec<DesktopCandidate> {
-    let mut best: HashMap<String, (bool, std::time::SystemTime, DesktopCandidate)> = HashMap::new();
+    let mut best: HashMap<String, (u8, std::time::SystemTime, DesktopCandidate)> = HashMap::new();
     for cand in candidates {
         let key = crate::model::canonical_dedup_key(&cand.name);
-        let is_pkg = cand.kind.is_direct_installer();
+        let tier: u8 = match &cand.kind {
+            DesktopSourceKind::InstallerFile { ext }
+                if ext.eq_ignore_ascii_case("exe") || ext.eq_ignore_ascii_case("msi") =>
+            {
+                3
+            }
+            DesktopSourceKind::InstallerFile { .. } => 2,
+            DesktopSourceKind::ShortcutAppDir { .. } | DesktopSourceKind::ShortcutSingleExe => 1,
+        };
         let mtime = fs::metadata(&cand.source_path)
             .and_then(|m| m.modified())
             .unwrap_or(std::time::UNIX_EPOCH);
         match best.get(&key) {
             None => {
-                best.insert(key, (is_pkg, mtime, cand));
+                best.insert(key, (tier, mtime, cand));
             }
-            Some((prev_pkg, prev_mtime, _)) => {
-                let replace = if is_pkg != *prev_pkg {
-                    // 官方原安装包始终优先于桌面快捷方式目录
-                    is_pkg
+            Some((prev_tier, prev_mtime, _)) => {
+                let replace = if tier != *prev_tier {
+                    tier > *prev_tier
                 } else {
-                    // 同类重复项保留最后添加/修改的那一个
                     mtime > *prev_mtime
                 };
                 if replace {
-                    best.insert(key, (is_pkg, mtime, cand));
+                    best.insert(key, (tier, mtime, cand));
                 }
             }
         }
@@ -616,7 +623,21 @@ pub fn start_extract_queue(
                     }
                 }
 
-                let out_name = item.output_filename();
+                let mut out_name = item.output_filename();
+                // 若原包为「套壳 ZIP」（内部仅含 1 个 .exe/.msi 且不含任何 .dll / .panda-main.txt），
+                // 提取入库时直接抽出内部 .exe/.msi 存盘，不再保留多余的 .zip 外壳
+                let wrapped_inner = match &item.kind {
+                    DesktopSourceKind::InstallerFile { ext }
+                        if ext.eq_ignore_ascii_case("zip") =>
+                    {
+                        inspect_wrapped_installer_in_zip(&item.source_path)
+                    }
+                    _ => None,
+                };
+                if let Some((_, ref inner_name, _)) = wrapped_inner {
+                    out_name = sanitize_filename(inner_name);
+                }
+
                 // 同名输出文件互斥锁，防止并发线程同时写入同一个 .part 文件
                 let lock_key = out_name.to_lowercase();
                 let file_mutex = locks.lock().ok().map(|mut map| {
@@ -631,37 +652,51 @@ pub fn start_extract_queue(
                 let part_path = dst.join(format!("{}.part", out_name));
                 let _ = fs::remove_file(&part_path);
 
-                let res = match &item.kind {
-                    DesktopSourceKind::InstallerFile { .. } => extract_installer_file(
+                let res = if let Some((entry_idx, ref inner_name, inner_size)) = wrapped_inner {
+                    extract_wrapped_installer_from_zip(
                         &item.source_path,
+                        entry_idx,
+                        inner_name,
+                        inner_size,
                         &part_path,
                         &dest_path,
-                        item.size_bytes,
                         move_installers,
                         &st,
                         &tx_w,
-                    ),
-                    DesktopSourceKind::ShortcutAppDir {
-                        app_dir,
-                        main_exe_rel,
-                    } => pack_dir_to_zip(
-                        app_dir,
-                        main_exe_rel,
-                        item.size_bytes,
-                        &part_path,
-                        fast_pack_store,
-                        &st,
-                        &tx_w,
                     )
-                    .and_then(|()| replace_file_safely(&part_path, &dest_path)),
-                    DesktopSourceKind::ShortcutSingleExe => pack_single_exe_to_zip(
-                        &item.source_path,
-                        &part_path,
-                        item.size_bytes,
-                        &st,
-                        &tx_w,
-                    )
-                    .and_then(|()| replace_file_safely(&part_path, &dest_path)),
+                } else {
+                    match &item.kind {
+                        DesktopSourceKind::InstallerFile { .. } => extract_installer_file(
+                            &item.source_path,
+                            &part_path,
+                            &dest_path,
+                            item.size_bytes,
+                            move_installers,
+                            &st,
+                            &tx_w,
+                        ),
+                        DesktopSourceKind::ShortcutAppDir {
+                            app_dir,
+                            main_exe_rel,
+                        } => pack_dir_to_zip(
+                            app_dir,
+                            main_exe_rel,
+                            item.size_bytes,
+                            &part_path,
+                            fast_pack_store,
+                            &st,
+                            &tx_w,
+                        )
+                        .and_then(|()| replace_file_safely(&part_path, &dest_path)),
+                        DesktopSourceKind::ShortcutSingleExe => pack_single_exe_to_zip(
+                            &item.source_path,
+                            &part_path,
+                            item.size_bytes,
+                            &st,
+                            &tx_w,
+                        )
+                        .and_then(|()| replace_file_safely(&part_path, &dest_path)),
+                    }
                 };
 
                 match res {
@@ -802,6 +837,141 @@ fn extract_installer_file(
 
     if move_file {
         fs::remove_file(src).map_err(|e| format!("已复制到软件包，但删除原文件失败: {}", e))?;
+    }
+    Ok(())
+}
+
+/// 快速探测一个 `.zip` 是否为「套壳安装包」（内部仅含 1 个 `.exe` 或 `.msi`，无 `.dll` 与 `.panda-main.txt`，
+/// 且文件总数 <= 6，排除绿色便携软件目录）。命中时返回 `(entry_index, file_name, uncompressed_size)`。
+fn inspect_wrapped_installer_in_zip(zip_path: &Path) -> Option<(usize, String, u64)> {
+    let f = File::open(zip_path).ok()?;
+    let mut archive = zip::ZipArchive::new(f).ok()?;
+    let mut installer_hit: Option<(usize, String, u64)> = None;
+    let mut installer_count = 0usize;
+    let mut file_count = 0usize;
+
+    for i in 0..archive.len() {
+        let Ok(entry) = archive.by_index_raw(i) else {
+            continue;
+        };
+        if entry.is_dir() || entry.is_symlink() {
+            continue;
+        }
+        let Some(rel) = entry.enclosed_name() else {
+            continue;
+        };
+        let fname = rel.file_name().and_then(|s| s.to_str())?;
+        if fname.eq_ignore_ascii_case(PANDA_MAIN_MARKER) {
+            return None;
+        }
+        file_count += 1;
+        if file_count > 6 {
+            return None;
+        }
+        if let Some(ext) = rel.extension().and_then(|s| s.to_str()) {
+            if ext.eq_ignore_ascii_case("dll")
+                || ext.eq_ignore_ascii_case("pak")
+                || ext.eq_ignore_ascii_case("asar")
+            {
+                return None;
+            }
+            if ext.eq_ignore_ascii_case("exe") || ext.eq_ignore_ascii_case("msi") {
+                installer_count += 1;
+                if installer_count > 1 {
+                    return None;
+                }
+                installer_hit = Some((i, fname.to_string(), entry.size()));
+            }
+        }
+    }
+
+    if installer_count == 1 {
+        installer_hit
+    } else {
+        None
+    }
+}
+
+/// 将套壳 ZIP 内的单个 `.exe` / `.msi` 直接流式抽出并原子落盘到 `packages/`，省去多余 ZIP 外壳
+#[allow(clippy::too_many_arguments)]
+fn extract_wrapped_installer_from_zip(
+    zip_path: &Path,
+    entry_idx: usize,
+    inner_name: &str,
+    inner_size: u64,
+    part_dest: &Path,
+    final_dest: &Path,
+    move_source: bool,
+    stop_flag: &Arc<AtomicBool>,
+    tx: &Sender<ExtractEvent>,
+) -> Result<(), String> {
+    const MAX_UNWRAP_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+    if inner_size > MAX_UNWRAP_BYTES {
+        return Err("套壳安装包体积超出安全上限 (16 GB)".to_string());
+    }
+    send_log(
+        tx,
+        format!(
+            "检测到套壳 ZIP，正在直接抽出内部安装包: {}",
+            inner_name
+        ),
+    );
+    let src_file = File::open(zip_path).map_err(|e| format!("打开套壳 ZIP 失败: {}", e))?;
+    let mut archive =
+        zip::ZipArchive::new(src_file).map_err(|e| format!("解析套壳 ZIP 失败: {}", e))?;
+    let mut entry = archive
+        .by_index(entry_idx)
+        .map_err(|e| format!("读取套壳内部安装包失败: {}", e))?;
+
+    let out_file = File::create(part_dest).map_err(|e| format!("创建目标文件失败: {}", e))?;
+    let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, out_file);
+    let mut buf = vec![0u8; 1024 * 1024];
+    let mut copied = 0u64;
+    let total = inner_size.max(1);
+    let mut last_report = std::time::Instant::now();
+
+    loop {
+        if stop_flag.load(Ordering::SeqCst) {
+            return Err("__STOPPED__".to_string());
+        }
+        let n = entry
+            .read(&mut buf)
+            .map_err(|e| format!("解压套壳内部安装包失败: {}", e))?;
+        if n == 0 {
+            break;
+        }
+        copied = copied.saturating_add(n as u64);
+        if copied > MAX_UNWRAP_BYTES {
+            return Err("解压体积超出安全上限 (16 GB)".to_string());
+        }
+        writer
+            .write_all(&buf[..n])
+            .map_err(|e| format!("写入安装包失败: {}", e))?;
+        if last_report.elapsed().as_millis() >= 100 || copied >= total {
+            let frac = (copied as f32 / total as f32).clamp(0.0, 1.0);
+            let _ = tx.send(ExtractEvent::Progress {
+                item_frac: frac,
+                detail: format!(
+                    "抽出 {} ({:.1}/{:.1} MB)",
+                    inner_name,
+                    copied as f64 / (1024.0 * 1024.0),
+                    total as f64 / (1024.0 * 1024.0)
+                ),
+            });
+            last_report = std::time::Instant::now();
+        }
+    }
+
+    writer
+        .flush()
+        .map_err(|e| format!("刷盘写入失败: {}", e))?;
+    drop(writer);
+    drop(entry);
+    drop(archive);
+
+    replace_file_safely(part_dest, final_dest)?;
+    if move_source {
+        let _ = fs::remove_file(zip_path);
     }
     Ok(())
 }
@@ -1403,6 +1573,9 @@ fn should_skip_junk_file(file_name: &str) -> bool {
         || low.ends_with(".dmp")
         || low.ends_with(".bak")
         || low.ends_with(".tmp")
+        || low.ends_with(".lock")
+        || low.ends_with(".lck")
+        || low.ends_with(".pid")
         || low == "thumbs.db"
         || low == "desktop.ini"
 }
@@ -1492,7 +1665,50 @@ mod tests {
         assert!(should_skip_junk_file("debug.log"));
         assert!(should_skip_junk_file("crash.dmp"));
         assert!(should_skip_junk_file("ffmpeg.dll.bak"));
+        assert!(should_skip_junk_file("app.run.lock"));
         assert!(!should_skip_junk_file("Telegram.exe"));
+    }
+
+    #[test]
+    fn test_inspect_wrapped_installer_in_zip_distinguishes_portable_apps() {
+        let root = std::env::temp_dir().join("panda-unwrap-zip-test");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        // 1. 套壳安装包 ZIP（仅含 1 个 .exe + 1 个说明文本，无 .dll）-> 应命中拆包
+        let wrapped = root.join("devecostudio-windows-26.0.0.851.zip");
+        {
+            let f = File::create(&wrapped).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            zw.start_file("deveco-studio-26.0.0.851.exe", opts).unwrap();
+            zw.write_all(b"MZ_FAKE_INSTALLER").unwrap();
+            zw.start_file("readme.txt", opts).unwrap();
+            zw.write_all(b"ok").unwrap();
+            zw.finish().unwrap();
+        }
+        let hit = inspect_wrapped_installer_in_zip(&wrapped);
+        assert!(hit.is_some());
+        assert_eq!(
+            hit.as_ref().map(|(_, n, _)| n.as_str()),
+            Some("deveco-studio-26.0.0.851.exe")
+        );
+
+        // 2. 绿色便携软件 ZIP（含 .exe + .dll）-> 绝不拆包，保持 ZIP
+        let portable = root.join("portable-tool.zip");
+        {
+            let f = File::create(&portable).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            zw.start_file("tool.exe", opts).unwrap();
+            zw.write_all(b"MZ").unwrap();
+            zw.start_file("core.dll", opts).unwrap();
+            zw.write_all(b"DLL").unwrap();
+            zw.finish().unwrap();
+        }
+        assert!(inspect_wrapped_installer_in_zip(&portable).is_none());
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

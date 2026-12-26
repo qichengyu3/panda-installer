@@ -4,6 +4,14 @@
 
 ---
 
+## v1.0.9（强制优先 EXE 原安装包 + 套壳 ZIP 自动抽出 EXE）
+
+- **同名去重强制优先 `.exe` / `.msi`（`src/desktop.rs` / `src/scanner.rs`）**：无论是主装机列表还是桌面提取列表，同一软件同时存在 `.exe`/`.msi` 与 `.zip`（如 `v2rayN`、`geek`）时，强制优先保留 `.exe`/`.msi`，同类再保留最新修改的那 1 份。
+- **套壳 ZIP 入库自动抽出内部 `.exe` / `.msi`（`src/desktop.rs`）**：提取原安装包 `.zip` 时，若检测到内部仅含 1 个 `.exe`/`.msi` 且不含 `.dll`/`.pak`/`.asar`/`.panda-main.txt`（如 `devecostudio-windows-26.0.0.851.zip`、`v2rayN.zip`），直接流式抽出内部 `.exe`/`.msi` 存入 `packages/`，不再多套一层 `.zip`；含 `.dll` 的绿色便携包保持原样。
+- **跳过后台服务锁文件（`src/desktop.rs`）**：`should_skip_junk_file` 新增跳过 `.lock` / `.lck` / `.pid`，避免 MuMu 模拟器等后台运行锁文件阻断打包。
+
+---
+
 ## v1.0.8（启用 ZIP64 大文件支持）
 
 - **修复 >4 GB 大包写入报错 `Large file option has not been set`（`src/desktop.rs`）**：为 `pack_dir_to_zip` 与 `pack_single_exe_to_zip` 的 `SimpleFileOptions` 启用 `.large_file(true)`（ZIP64 格式），解决打包含超大镜像/组件（如腾讯应用宝等 >4 GB 目录）时的 ZIP32 4 GB 上限报错。
