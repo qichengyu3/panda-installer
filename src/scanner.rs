@@ -678,7 +678,7 @@ fn extract_core_app_token(raw: &str) -> String {
 }
 
 /// 通过扩展名 + EXE 头部/尾部特征字节智能识别安装引擎
-fn detect_installer_kind(path: &Path, ext_lower: &str) -> InstallerKind {
+pub fn detect_installer_kind(path: &Path, ext_lower: &str) -> InstallerKind {
     match ext_lower {
         "msi" => return InstallerKind::Msi,
         "zip" => return InstallerKind::ZipPortable,

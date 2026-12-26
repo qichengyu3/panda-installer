@@ -40,6 +40,15 @@ struct TaskRecord {
     reason: Option<String>,
 }
 
+struct PendingZipInstaller {
+    /// 原始 ZIP 任务项（用于回写 UI 状态与排查报告）
+    orig_item: AppItem,
+    /// 解压出来的真实安装程序路径
+    installer_path: PathBuf,
+    /// 探测到的安装引擎类型
+    detected_kind: InstallerKind,
+}
+
 struct SharedState {
     success: usize,
     failed: usize,
@@ -48,6 +57,7 @@ struct SharedState {
     task_records: Vec<TaskRecord>,
     session_logs: Vec<String>,
     pending_shortcuts: Vec<(String, PathBuf)>,
+    pending_zip_installers: Vec<PendingZipInstaller>,
 }
 
 impl SharedState {
@@ -60,6 +70,7 @@ impl SharedState {
             task_records: Vec::new(),
             session_logs: Vec::new(),
             pending_shortcuts: Vec::new(),
+            pending_zip_installers: Vec::new(),
         }
     }
 }
@@ -219,7 +230,35 @@ pub fn start_install_queue(
                             &lp_w,
                             &sh_w,
                         );
-                        record_outcome(&tx_w, &lp_w, &sh_w, item, outcome);
+                        match outcome {
+                            InstallOutcome::DeferredInstaller {
+                                installer_path,
+                                detected_kind,
+                            } => {
+                                log_shared(
+                                    &tx_w,
+                                    &lp_w,
+                                    &sh_w,
+                                    format!(
+                                        "[{}] 识别为 ZIP 套壳安装包（{} -> {}），将在安装通道自动执行安装",
+                                        item.name,
+                                        installer_path
+                                            .file_name()
+                                            .unwrap_or_default()
+                                            .to_string_lossy(),
+                                        detected_kind.label()
+                                    ),
+                                );
+                                if let Ok(mut st) = sh_w.lock() {
+                                    st.pending_zip_installers.push(PendingZipInstaller {
+                                        orig_item: item,
+                                        installer_path,
+                                        detected_kind,
+                                    });
+                                }
+                            }
+                            other => record_outcome(&tx_w, &lp_w, &sh_w, item, other),
+                        }
                     }
                 });
                 handles.push(h);
@@ -302,6 +341,62 @@ pub fn start_install_queue(
             let _ = h.join();
         }
 
+        // 串行执行从 ZIP 内部自动识别出的套壳安装包（避免并发抢占 Windows 安装锁）
+        let deferred_installers: Vec<PendingZipInstaller> = shared
+            .lock()
+            .map(|mut s| std::mem::take(&mut s.pending_zip_installers))
+            .unwrap_or_default();
+        for pending in deferred_installers {
+            let orig = pending.orig_item;
+            if stop_flag.load(Ordering::SeqCst) {
+                record_outcome(&tx, &log_path, &shared, orig, InstallOutcome::Stopped);
+                continue;
+            }
+            let my_skip_gen = skip_flag.load(Ordering::SeqCst);
+            let mut run_item = orig.clone();
+            run_item.full_path = pending.installer_path;
+            run_item.kind = pending.detected_kind;
+            if run_item.silent_args.trim().is_empty() {
+                run_item.silent_args = run_item.kind.default_silent_args().to_string();
+            }
+            log_shared(
+                &tx,
+                &log_path,
+                &shared,
+                format!(
+                    "开始自动安装套壳包 [{}] ({})...",
+                    run_item.name,
+                    run_item.kind.label()
+                ),
+            );
+            let outcome = if run_item.kind == InstallerKind::Msi {
+                install_msi(
+                    &run_item,
+                    &install_dir,
+                    apply_install_dir,
+                    my_skip_gen,
+                    &skip_flag,
+                    &stop_flag,
+                    &tx,
+                    &log_path,
+                    &shared,
+                )
+            } else {
+                install_exe(
+                    &run_item,
+                    &install_dir,
+                    apply_install_dir,
+                    my_skip_gen,
+                    &skip_flag,
+                    &stop_flag,
+                    &tx,
+                    &log_path,
+                    &shared,
+                )
+            };
+            record_outcome(&tx, &log_path, &shared, orig, outcome);
+        }
+
         // 一次性批量创建全部 ZIP 桌面快捷方式（将 N 次 PowerShell 冷启动合并为 1 次）
         if create_shortcut_for_zip {
             let shortcuts: Vec<(String, PathBuf)> = shared
@@ -362,6 +457,10 @@ enum InstallOutcome {
     Skipped,
     Stopped,
     Failed(String),
+    DeferredInstaller {
+        installer_path: PathBuf,
+        detected_kind: InstallerKind,
+    },
 }
 
 fn record_outcome(
@@ -442,6 +541,7 @@ fn record_outcome(
                 status: InstallStatus::Failed(msg),
             });
         }
+        InstallOutcome::DeferredInstaller { .. } => {}
     }
 }
 
@@ -818,6 +918,7 @@ fn install_zip(
     }
 
     let mut exe_candidates: Vec<PathBuf> = Vec::new();
+    let mut msi_candidates: Vec<PathBuf> = Vec::new();
     let mut copy_buf = vec![0u8; 512 * 1024];
 
     for i in 0..archive.len() {
@@ -872,19 +973,33 @@ fn install_zip(
                 return early_outcome;
             }
 
-            if out_path
-                .extension()
-                .and_then(|s| s.to_str())
-                .map(|s| s.eq_ignore_ascii_case("exe"))
-                .unwrap_or(false)
-            {
-                exe_candidates.push(out_path);
+            if let Some(ext) = out_path.extension().and_then(|s| s.to_str()) {
+                if ext.eq_ignore_ascii_case("exe") {
+                    exe_candidates.push(out_path);
+                } else if ext.eq_ignore_ascii_case("msi") {
+                    msi_candidates.push(out_path);
+                }
             }
         }
     }
 
     // 优先读取桌面提取时写入的精准主入口标记 .panda-main.txt，读完顺手清理
     let marker_path = target_dir.join(PANDA_MAIN_MARKER);
+    let has_panda_marker = marker_path.is_file();
+
+    // 智能识别「ZIP 套壳安装包」（无 .panda-main.txt，且内部仅含 1 个 MSI 或 1 个安装引擎 EXE）
+    // 自动交由串行安装通道静默安装，绝不把 Setup.exe 安装向导错建到桌面上！
+    if !has_panda_marker {
+        if let Some((inst_path, inst_kind)) =
+            detect_wrapped_installer(&exe_candidates, &msi_candidates)
+        {
+            return InstallOutcome::DeferredInstaller {
+                installer_path: inst_path,
+                detected_kind: inst_kind,
+            };
+        }
+    }
+
     let main_exe = if let Ok(rel_exe) = fs::read_to_string(&marker_path) {
         let _ = fs::remove_file(&marker_path);
         let candidate = target_dir.join(rel_exe.trim());
@@ -936,6 +1051,42 @@ fn copy_zip_entry<R: Read, W: Write>(
             Err(e) => return Err(InstallOutcome::Failed(format!("解压读取失败: {}", e))),
         }
     }
+}
+
+/// 判断解压结果是否为「ZIP 套壳安装包」：
+/// - 仅含 1 个 .msi 且无 .exe -> 直接识别为 MSI 安装包
+/// - 仅含 1 个 .exe 且特征字节命中已知安装引擎（Inno/NSIS/InstallShield/Squirrel/WiX）或文件名含 setup/installer -> 识别为安装包
+/// - 普通绿色单文件软件（如 geek.exe）不会误触发
+fn detect_wrapped_installer(
+    exe_candidates: &[PathBuf],
+    msi_candidates: &[PathBuf],
+) -> Option<(PathBuf, InstallerKind)> {
+    if msi_candidates.len() == 1 && exe_candidates.is_empty() {
+        return Some((msi_candidates[0].clone(), InstallerKind::Msi));
+    }
+    if exe_candidates.len() == 1 && msi_candidates.is_empty() {
+        let exe = &exe_candidates[0];
+        let kind = crate::scanner::detect_installer_kind(exe, "exe");
+        let is_known_engine = !matches!(kind, InstallerKind::ExeGeneric | InstallerKind::ZipPortable);
+        let name_looks_installer = exe
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(looks_like_installer_name)
+            .unwrap_or(false);
+        if is_known_engine || name_looks_installer {
+            return Some((exe.clone(), kind));
+        }
+    }
+    None
+}
+
+fn looks_like_installer_name(stem: &str) -> bool {
+    let low = stem.to_ascii_lowercase();
+    low.contains("setup")
+        || low.contains("installer")
+        || low.ends_with("-install")
+        || low.ends_with("_install")
+        || low.contains("安装程序")
 }
 
 /// 智能挑选 ZIP 中最可能是主程序的 .exe（避开 Uninstall/Update/CrashHelper 等辅助程序）
@@ -1242,5 +1393,13 @@ mod tests {
             args,
             vec!["/VERYSILENT", r"/DIR=D:\My Apps\App One", "/NORESTART"]
         );
+    }
+
+    #[test]
+    fn test_looks_like_installer_name() {
+        assert!(looks_like_installer_name("v2rayN-Desktop-Setup-x64-7.24.1"));
+        assert!(looks_like_installer_name("MyApp_Installer_2.0"));
+        assert!(!looks_like_installer_name("geek"));
+        assert!(!looks_like_installer_name("Telegram"));
     }
 }
