@@ -310,25 +310,20 @@ impl InstallerApp {
         });
     }
 
-    fn save_current_config(&mut self) {
+    /// 静默自动持久化配置（无需手动点保存；若仍在初始扫描中则跳过以免覆盖旧配置）
+    fn auto_save_config(&self) {
+        if self.pkg_scan_rx.is_some() {
+            return;
+        }
         let cfg_path = config_path_for_packages_dir(&self.packages_dir);
-        match save_config(
+        let _ = save_config(
             &cfg_path,
             &self.install_dir,
             self.apply_install_dir,
             self.create_shortcut_for_zip,
             self.zip_concurrency,
             &self.items,
-        ) {
-            Ok(()) => {
-                self.toast_msg = Some("配置已保存".to_string());
-                self.push_log(format!("已保存配置到: {}", cfg_path.display()));
-            }
-            Err(e) => {
-                self.toast_msg = Some(e.clone());
-                self.push_log(e);
-            }
-        }
+        );
     }
 
     fn pick_install_dir(&mut self) {
@@ -339,6 +334,7 @@ impl InstallerApp {
         }
         if let Some(dir) = dlg.pick_folder() {
             self.install_dir = dir.display().to_string();
+            self.auto_save_config();
             self.refresh_disk_free(true);
             self.trigger_packages_scan(false);
         }
@@ -356,6 +352,8 @@ impl InstallerApp {
             self.toast_msg = Some("请至少勾选一个软件".to_string());
             return;
         }
+
+        self.auto_save_config();
 
         for item in &mut self.items {
             if item.selected {
@@ -617,6 +615,8 @@ impl eframe::App for InstallerApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.auto_save_config();
+
         if let Some(ref handle) = self.worker {
             handle.stop_all.store(true, Ordering::SeqCst);
         }
@@ -908,23 +908,30 @@ impl InstallerApp {
                 }
             });
 
-            // 最右侧：轻量文字快捷操作
+            // 最右侧：仅保留「切换目录」与「重新扫描」
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_enabled_ui(!is_busy, |ui| {
-                    if self.active_tab == ActiveTab::InstallList
-                        && subtle_text_btn(ui, "保存").clicked()
+                    let rescan_tip = if self.active_tab == ActiveTab::InstallList {
+                        "重新扫描当前软件包目录中的安装包、版本号与本机已安装状态"
+                    } else {
+                        "重新扫描桌面上的安装包与软件快捷方式"
+                    };
+                    if subtle_text_btn(ui, "重新扫描")
+                        .on_hover_text(rescan_tip)
+                        .clicked()
                     {
-                        self.save_current_config();
-                    }
-                    if subtle_text_btn(ui, "重扫").clicked() {
                         if self.active_tab == ActiveTab::InstallList {
                             self.rescan_packages();
                         } else {
                             self.trigger_desktop_scan();
                         }
                     }
+                    ui.add_space(4.0);
                     if subtle_text_btn(ui, "切换目录")
-                        .on_hover_text(self.packages_dir.display().to_string())
+                        .on_hover_text(format!(
+                            "切换软件包所在目录\n当前：{}",
+                            self.packages_dir.display()
+                        ))
                         .clicked()
                     {
                         if let Some(dir) = rfd::FileDialog::new()
@@ -934,15 +941,6 @@ impl InstallerApp {
                             self.packages_dir = dir;
                             self.rescan_packages();
                         }
-                    }
-                    if subtle_text_btn(ui, "打开目录")
-                        .on_hover_text(self.packages_dir.display().to_string())
-                        .clicked()
-                    {
-                        let _ = std::fs::create_dir_all(&self.packages_dir);
-                        let _ = Command::new(crate::model::win_system_exe("explorer.exe"))
-                            .arg(&self.packages_dir)
-                            .spawn();
                     }
                 });
             });
@@ -1056,6 +1054,7 @@ impl InstallerApp {
                         .clicked()
                     {
                         self.apply_install_dir = !self.apply_install_dir;
+                        self.auto_save_config();
                     }
                     ui.add_space(10.0);
                     if inline_dot_toggle(ui, "ZIP 建快捷方式", self.create_shortcut_for_zip)
@@ -1063,6 +1062,7 @@ impl InstallerApp {
                         .clicked()
                     {
                         self.create_shortcut_for_zip = !self.create_shortcut_for_zip;
+                        self.auto_save_config();
                     }
                     ui.add_space(10.0);
                     if inline_dot_toggle(
@@ -1076,6 +1076,7 @@ impl InstallerApp {
                     .clicked()
                     {
                         self.zip_concurrency = (self.zip_concurrency % 4) + 1;
+                        self.auto_save_config();
                     }
                 });
 
