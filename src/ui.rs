@@ -9,10 +9,10 @@ use crate::model::{
 use crate::runner::{start_install_queue, InstallHandle, WorkerEvent};
 use crate::scanner::{
     config_path_for_packages_dir, load_saved_config, rename_packages_with_versions,
-    resolve_default_packages_dir, save_config, scan_packages_dir,
+    resolve_default_packages_dir, save_config, scan_packages_dir_with_progress, PackageScanEvent,
 };
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Shadow, Stroke, Vec2};
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::Ordering;
@@ -119,6 +119,35 @@ struct ConflictGuardModal {
     safe_uninstalled_count: usize,
 }
 
+#[derive(Debug, Clone)]
+struct RescanSummary {
+    total: usize,
+    installable: usize,
+    installed: usize,
+    upgradable: usize,
+    downgrade_risk: usize,
+    exe_cnt: usize,
+    msi_cnt: usize,
+    zip_cnt: usize,
+    added: usize,
+    removed: usize,
+    status_changed: usize,
+    elapsed_ms: u128,
+}
+
+#[derive(Debug, Clone)]
+enum RescanModalState {
+    Scanning {
+        target_frac: f32,
+        display_frac: f32,
+        detail: String,
+        started_at: Instant,
+        prev_snapshot: HashMap<String, bool>,
+        finished_pending: Option<RescanSummary>,
+    },
+    Summary(RescanSummary),
+}
+
 pub struct InstallerApp {
     show_extract_modal: bool,
     use_acrylic_glass: bool,
@@ -132,7 +161,8 @@ pub struct InstallerApp {
     zip_concurrency: usize,
     items: Vec<AppItem>,
     pkg_scan_gen: u64,
-    pkg_scan_rx: Option<Receiver<(u64, Vec<AppItem>)>>,
+    pkg_scan_rx: Option<Receiver<(u64, PackageScanEvent)>>,
+    rescan_modal: Option<RescanModalState>,
     search_query: String,
     selected_category: String,
     worker: Option<InstallHandle>,
@@ -218,6 +248,7 @@ impl InstallerApp {
             items: Vec::new(),
             pkg_scan_gen: 0,
             pkg_scan_rx: None,
+            rescan_modal: None,
             search_query: String::new(),
             selected_category: "全部".to_string(),
             worker: None,
@@ -309,7 +340,20 @@ impl InstallerApp {
         self.worker.is_some() || self.extract_worker.is_some()
     }
 
-    fn rescan_packages(&mut self) {
+    fn rescan_packages_with_modal(&mut self) {
+        let prev_snapshot: HashMap<String, bool> = self
+            .items
+            .iter()
+            .map(|i| (i.rel_path.clone(), i.installed_locally))
+            .collect();
+        self.rescan_modal = Some(RescanModalState::Scanning {
+            target_frac: 0.05,
+            display_frac: 0.0,
+            detail: "正在初始化扫描环境...".to_string(),
+            started_at: Instant::now(),
+            prev_snapshot,
+            finished_pending: None,
+        });
         self.trigger_packages_scan(true);
     }
 
@@ -326,8 +370,16 @@ impl InstallerApp {
         thread::spawn(move || {
             let cfg_path = config_path_for_packages_dir(&dir);
             let saved = load_saved_config(&cfg_path);
-            let list = scan_packages_dir(&dir, &saved, &install_dir);
-            let _ = tx.send((gen, list));
+            let tx_prog = tx.clone();
+            let list = scan_packages_dir_with_progress(
+                &dir,
+                &saved,
+                &install_dir,
+                move |frac, detail| {
+                    let _ = tx_prog.send((gen, PackageScanEvent::Progress { frac, detail }));
+                },
+            );
+            let _ = tx.send((gen, PackageScanEvent::Finished(list)));
         });
     }
 
@@ -531,23 +583,117 @@ impl InstallerApp {
     fn poll_background_tasks(&mut self) {
         let mut new_logs: Vec<String> = Vec::new();
 
+        let mut pkg_scan_done = false;
         if let Some(rx) = &self.pkg_scan_rx {
-            if let Ok((gen, list)) = rx.try_recv() {
-                if gen == self.pkg_scan_gen {
-                    let cnt = list.len();
-                    self.items = list;
-                    self.selected_category = "全部".to_string();
-                    self.pkg_scan_rx = None;
-                    new_logs.push(format!(
-                        "已加载目录: {}（共发现 {} 个安装包）",
-                        self.packages_dir.display(),
-                        cnt
-                    ));
-                    if self.toast_msg.as_deref() == Some("正在扫描软件包...") {
-                        self.toast_msg = Some(format!("已扫描到 {} 个软件包", cnt));
+            while let Ok((gen, ev)) = rx.try_recv() {
+                if gen != self.pkg_scan_gen {
+                    continue;
+                }
+                match ev {
+                    PackageScanEvent::Progress { frac, detail } => {
+                        if let Some(RescanModalState::Scanning {
+                            target_frac,
+                            detail: cur_detail,
+                            ..
+                        }) = &mut self.rescan_modal
+                        {
+                            *target_frac = target_frac.max(frac.clamp(0.0, 0.98));
+                            *cur_detail = detail;
+                        }
+                    }
+                    PackageScanEvent::Finished(list) => {
+                        let total = list.len();
+                        let installed = list.iter().filter(|i| i.installed_locally).count();
+                        let installable = total.saturating_sub(installed);
+                        let upgradable = list
+                            .iter()
+                            .filter(|i| matches!(i.install_relation, InstallRelation::CanUpgrade))
+                            .count();
+                        let downgrade_risk = list
+                            .iter()
+                            .filter(|i| {
+                                matches!(i.install_relation, InstallRelation::DowngradeRisk)
+                            })
+                            .count();
+                        let zip_cnt = list
+                            .iter()
+                            .filter(|i| matches!(i.kind, InstallerKind::ZipPortable))
+                            .count();
+                        let msi_cnt = list
+                            .iter()
+                            .filter(|i| matches!(i.kind, InstallerKind::Msi))
+                            .count();
+                        let exe_cnt = total.saturating_sub(zip_cnt + msi_cnt);
+
+                        if let Some(RescanModalState::Scanning {
+                            target_frac,
+                            detail,
+                            started_at,
+                            prev_snapshot,
+                            finished_pending,
+                            ..
+                        }) = &mut self.rescan_modal
+                        {
+                            let mut added = 0usize;
+                            let mut status_changed = 0usize;
+                            let mut new_keys: HashSet<&str> = HashSet::with_capacity(total);
+                            for it in &list {
+                                new_keys.insert(it.rel_path.as_str());
+                                match prev_snapshot.get(&it.rel_path) {
+                                    None => added += 1,
+                                    Some(&was_installed)
+                                        if was_installed != it.installed_locally =>
+                                    {
+                                        status_changed += 1;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            let removed = prev_snapshot
+                                .keys()
+                                .filter(|k| !new_keys.contains(k.as_str()))
+                                .count();
+
+                            *target_frac = 1.0;
+                            *detail = "扫描完成，正在汇总结果...".to_string();
+                            *finished_pending = Some(RescanSummary {
+                                total,
+                                installable,
+                                installed,
+                                upgradable,
+                                downgrade_risk,
+                                exe_cnt,
+                                msi_cnt,
+                                zip_cnt,
+                                added,
+                                removed,
+                                status_changed,
+                                elapsed_ms: started_at.elapsed().as_millis(),
+                            });
+                        }
+
+                        self.items = list;
+                        self.selected_category = "全部".to_string();
+                        pkg_scan_done = true;
+                        new_logs.push(format!(
+                            "已加载目录: {}（共 {} 个：可安装 {} · 已安装 {}）",
+                            self.packages_dir.display(),
+                            total,
+                            installable,
+                            installed
+                        ));
+                        if self.toast_msg.as_deref() == Some("正在扫描软件包...") {
+                            self.toast_msg = Some(format!(
+                                "扫描完成：共 {} 个（可装 {} · 已装 {}）",
+                                total, installable, installed
+                            ));
+                        }
                     }
                 }
             }
+        }
+        if pkg_scan_done {
+            self.pkg_scan_rx = None;
         }
 
         let mut desktop_scan_done = false;
@@ -875,8 +1021,13 @@ impl eframe::App for InstallerApp {
 
         self.poll_background_tasks();
         self.refresh_disk_free(false);
-        if self.is_busy() || self.desktop_scan_rx.is_some() || self.pkg_scan_rx.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(40));
+        let rescan_animating = matches!(self.rescan_modal, Some(RescanModalState::Scanning { .. }));
+        if self.is_busy()
+            || self.desktop_scan_rx.is_some()
+            || self.pkg_scan_rx.is_some()
+            || rescan_animating
+        {
+            ctx.request_repaint_after(Duration::from_millis(25));
         }
 
         let is_busy = self.is_busy();
@@ -998,6 +1149,7 @@ impl eframe::App for InstallerApp {
             });
 
         self.render_extract_modal(ctx, is_busy);
+        self.render_rescan_modal(ctx);
         self.render_completion_modal(ctx);
         self.render_conflict_guard_modal(ctx);
     }
@@ -1074,7 +1226,7 @@ impl InstallerApp {
                         .on_hover_text("重新扫描当前软件包目录中的安装包、版本号与本机已安装状态")
                         .clicked()
                     {
-                        self.rescan_packages();
+                        self.rescan_packages_with_modal();
                     }
                     ui.add_space(6.0);
                     let dir_btn_label = format!("安装到: {}", self.install_dir);
@@ -1204,7 +1356,7 @@ impl InstallerApp {
                                 self.push_log(l);
                             }
                             if renamed > 0 {
-                                self.rescan_packages();
+                                self.trigger_packages_scan(false);
                                 self.toast_msg =
                                     Some(format!("已补全 {} 个文件名版本号", renamed));
                             }
@@ -2188,9 +2340,20 @@ impl InstallerApp {
                             });
                             ui.add_space(8.0);
                             egui::Frame::NONE
-                                .fill(UI_WHITE)
+                                .fill(if self.use_acrylic_glass {
+                                    UI_GLASS_INPUT
+                                } else {
+                                    UI_WHITE
+                                })
                                 .corner_radius(CornerRadius::same(99))
-                                .stroke(Stroke::new(1.0_f32, UI_BORDER))
+                                .stroke(Stroke::new(
+                                    1.0_f32,
+                                    if self.use_acrylic_glass {
+                                        UI_GLASS_RIM
+                                    } else {
+                                        UI_BORDER
+                                    },
+                                ))
                                 .inner_margin(Margin::symmetric(12, 5))
                                 .show(ui, |ui| {
                                     ui.add(
@@ -2396,6 +2559,302 @@ impl InstallerApp {
 
         if close_now {
             self.show_extract_modal = false;
+        }
+    }
+
+    /// 「重新扫描」专属加载与扫描情况汇总弹窗（磨砂玻璃风格 + 浅蓝/浅红双色）
+    fn render_rescan_modal(&mut self, ctx: &egui::Context) {
+        if self.rescan_modal.is_none() {
+            return;
+        }
+
+        // 先处理扫描中的平滑进度推进与阶段切换
+        let mut promote_summary: Option<RescanSummary> = None;
+        let is_scanning = matches!(self.rescan_modal, Some(RescanModalState::Scanning { .. }));
+        if let Some(RescanModalState::Scanning {
+            target_frac,
+            display_frac,
+            started_at,
+            finished_pending,
+            ..
+        }) = &mut self.rescan_modal
+        {
+            let elapsed = started_at.elapsed().as_secs_f32();
+            if finished_pending.is_some() {
+                // 扫描已完成：用约 0.36s 丝滑跑满到 100%，既有清晰进度反馈又不拖慢操作
+                let time_frac = (elapsed / 0.36).clamp(0.0, 1.0);
+                let step_target = time_frac.max(*display_frac);
+                *display_frac = (*display_frac + ((step_target - *display_frac) * 0.35).max(0.035))
+                    .min(1.0);
+                if *display_frac >= 0.995 && elapsed >= 0.34 {
+                    promote_summary = finished_pending.take();
+                }
+            } else {
+                let effective = target_frac.max((0.06 + elapsed * 0.35).min(0.88));
+                let diff = effective - *display_frac;
+                if diff > 0.001 {
+                    *display_frac = (*display_frac + (diff * 0.25).max(0.01)).min(effective);
+                }
+            }
+        }
+        if let Some(summary) = promote_summary {
+            self.rescan_modal = Some(RescanModalState::Summary(summary));
+        }
+
+        let Some(state_snapshot) = self.rescan_modal.clone() else {
+            return;
+        };
+
+        let mut close_now = false;
+        if !is_scanning
+            && ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.key_pressed(egui::Key::Enter))
+        {
+            close_now = true;
+        }
+
+        let screen = ctx.screen_rect();
+        egui::Area::new(egui::Id::new("rescan_modal_backdrop"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let (_, resp) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+                ui.painter().rect_filled(
+                    screen,
+                    CornerRadius::ZERO,
+                    Color32::from_rgba_unmultiplied(24, 34, 56, 76),
+                );
+                if resp.clicked() && !is_scanning {
+                    close_now = true;
+                }
+            });
+
+        let modal_frame = egui::Frame::NONE
+            .fill(if self.use_acrylic_glass {
+                UI_GLASS_MODAL
+            } else {
+                UI_WHITE
+            })
+            .corner_radius(CornerRadius::same(16))
+            .stroke(Stroke::new(
+                1.0_f32,
+                if self.use_acrylic_glass {
+                    UI_GLASS_RIM
+                } else {
+                    UI_BORDER
+                },
+            ))
+            .shadow(Shadow {
+                offset: [0, 16],
+                blur: 40,
+                spread: 0,
+                color: Color32::from_rgba_unmultiplied(20, 30, 60, 42),
+            })
+            .inner_margin(Margin::symmetric(26, 22));
+
+        match state_snapshot {
+            RescanModalState::Scanning {
+                display_frac,
+                detail,
+                ..
+            } => {
+                egui::Window::new("rescan_modal_card")
+                    .order(egui::Order::Tooltip)
+                    .title_bar(false)
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                    .fixed_size(Vec2::new(430.0, 210.0))
+                    .frame(modal_frame)
+                    .show(ctx, |ui| {
+                        ui.vertical_centered(|ui| {
+                            ui.add(egui::Image::new((
+                                self.panda_avatar.id(),
+                                Vec2::splat(48.0),
+                            )));
+                            ui.add_space(10.0);
+                            ui.label(
+                                RichText::new("正在重新扫描软件包...")
+                                    .size(16.5)
+                                    .strong()
+                                    .color(UI_INK),
+                            );
+                            ui.add_space(4.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(self.packages_dir.display().to_string())
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(UI_MUTED),
+                                )
+                                .truncate(),
+                            );
+                            ui.add_space(16.0);
+                            player_progress_bar(ui, display_frac, 360.0, &detail, true);
+                        });
+                    });
+            }
+            RescanModalState::Summary(s) => {
+                let has_ver_hints = s.upgradable > 0 || s.downgrade_risk > 0;
+                let modal_h = if has_ver_hints { 316.0 } else { 286.0 };
+
+                egui::Window::new("rescan_modal_card")
+                    .order(egui::Order::Tooltip)
+                    .title_bar(false)
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                    .fixed_size(Vec2::new(450.0, modal_h))
+                    .frame(modal_frame)
+                    .show(ctx, |ui| {
+                        ui.vertical_centered(|ui| {
+                            ui.add(egui::Image::new((
+                                self.panda_avatar.id(),
+                                Vec2::splat(46.0),
+                            )));
+                            ui.add_space(8.0);
+                            ui.label(
+                                RichText::new("重新扫描完成")
+                                    .size(17.5)
+                                    .strong()
+                                    .color(UI_INK),
+                            );
+                            ui.add_space(3.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(self.packages_dir.display().to_string())
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(UI_MUTED),
+                                )
+                                .truncate(),
+                            );
+                            ui.add_space(14.0);
+
+                            // 核心三项扫描统计（浅蓝 / 浅红双色）
+                            ui.horizontal(|ui| {
+                                let row_w = 278.0;
+                                let pad = ((ui.available_width() - row_w) * 0.5).max(0.0);
+                                ui.add_space(pad);
+                                soft_badge(
+                                    ui,
+                                    &format!("共发现 {} 个", s.total),
+                                    UI_BLUE_SOFT,
+                                    UI_BLUE_TEXT,
+                                );
+                                soft_badge(
+                                    ui,
+                                    &format!("可安装 {} 个", s.installable),
+                                    UI_BLUE_SOFT,
+                                    UI_BLUE_TEXT,
+                                );
+                                soft_badge(
+                                    ui,
+                                    &format!("已安装 {} 个", s.installed),
+                                    UI_CORAL_SOFT,
+                                    UI_CORAL_TEXT,
+                                );
+                            });
+
+                            if has_ver_hints {
+                                ui.add_space(8.0);
+                                ui.horizontal(|ui| {
+                                    let badges_cnt = usize::from(s.upgradable > 0)
+                                        + usize::from(s.downgrade_risk > 0);
+                                    let row_w = badges_cnt as f32 * 116.0;
+                                    let pad = ((ui.available_width() - row_w) * 0.5).max(0.0);
+                                    ui.add_space(pad);
+                                    if s.upgradable > 0 {
+                                        soft_badge(
+                                            ui,
+                                            &format!("可升级 {} 个", s.upgradable),
+                                            UI_BLUE_SOFT,
+                                            UI_BLUE_TEXT,
+                                        );
+                                    }
+                                    if s.downgrade_risk > 0 {
+                                        soft_badge(
+                                            ui,
+                                            &format!("⚠ 本机更新 {} 个", s.downgrade_risk),
+                                            UI_CORAL_SOFT,
+                                            UI_CORAL_TEXT,
+                                        );
+                                    }
+                                });
+                            }
+
+                            ui.add_space(14.0);
+
+                            // 详细情况卡片：变动情况 + 包格式统计 + 耗时
+                            egui::Frame::NONE
+                                .fill(if self.use_acrylic_glass {
+                                    UI_GLASS_INPUT
+                                } else {
+                                    UI_SURFACE_SUBTLE
+                                })
+                                .corner_radius(CornerRadius::same(10))
+                                .stroke(Stroke::new(
+                                    1.0_f32,
+                                    if self.use_acrylic_glass {
+                                        UI_GLASS_RIM
+                                    } else {
+                                        UI_BORDER
+                                    },
+                                ))
+                                .inner_margin(Margin::symmetric(14, 10))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.with_layout(
+                                        egui::Layout::top_down(egui::Align::LEFT),
+                                        |ui| {
+                                            let mut delta_parts: Vec<String> = Vec::new();
+                                            if s.added > 0 {
+                                                delta_parts.push(format!("新增 +{}", s.added));
+                                            }
+                                            if s.removed > 0 {
+                                                delta_parts.push(format!("移除 -{}", s.removed));
+                                            }
+                                            if s.status_changed > 0 {
+                                                delta_parts.push(format!(
+                                                    "状态更新 {} 项",
+                                                    s.status_changed
+                                                ));
+                                            }
+                                            let delta_line = if delta_parts.is_empty() {
+                                                "本次变化：安装包与本机状态无变动（已是最新）"
+                                                    .to_string()
+                                            } else {
+                                                format!("本次变化：{}", delta_parts.join(" · "))
+                                            };
+                                            ui.label(
+                                                RichText::new(delta_line)
+                                                    .size(12.0)
+                                                    .color(UI_INK),
+                                            );
+                                            ui.add_space(4.0);
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "格式分布：EXE {} 个 · MSI {} 个 · ZIP 绿色包 {} 个（耗时 {} ms）",
+                                                    s.exe_cnt, s.msi_cnt, s.zip_cnt, s.elapsed_ms
+                                                ))
+                                                .size(11.5)
+                                                .color(UI_SLATE),
+                                            );
+                                        },
+                                    );
+                                });
+
+                            ui.add_space(16.0);
+
+                            if royal_primary_btn(ui, "知道了", true).clicked() {
+                                close_now = true;
+                            }
+                        });
+                    });
+            }
+        }
+
+        if close_now {
+            self.rescan_modal = None;
         }
     }
 

@@ -78,8 +78,29 @@ pub fn save_config(
     Ok(())
 }
 
-/// 扫描指定文件夹下的 .exe / .msi / .zip 文件（支持一层子文件夹作为分类）
+#[derive(Debug, Clone)]
+pub enum PackageScanEvent {
+    Progress { frac: f32, detail: String },
+    Finished(Vec<AppItem>),
+}
+
+/// 扫描指定文件夹下的 .exe / .msi / .zip 文件（支持一层子文件夹作为分类，测试便捷封装）
+#[cfg(test)]
 pub fn scan_packages_dir(packages_dir: &Path, saved: &SavedConfig, install_dir: &str) -> Vec<AppItem> {
+    scan_packages_dir_with_progress(packages_dir, saved, install_dir, |_, _| {})
+}
+
+/// 带真实阶段进度上报的软件包扫描（供手动「重新扫描」弹窗加载展示）
+pub fn scan_packages_dir_with_progress<F>(
+    packages_dir: &Path,
+    saved: &SavedConfig,
+    install_dir: &str,
+    mut on_progress: F,
+) -> Vec<AppItem>
+where
+    F: FnMut(f32, String),
+{
+    on_progress(0.08, "正在读取本机注册表与已安装软件索引...".to_string());
     let mut saved_map: HashMap<String, &SavedAppEntry> = HashMap::new();
     for entry in &saved.apps {
         saved_map.insert(entry.rel_path.clone(), entry);
@@ -87,6 +108,7 @@ pub fn scan_packages_dir(packages_dir: &Path, saved: &SavedConfig, install_dir: 
 
     let installed_index = collect_installed_index(install_dir);
 
+    on_progress(0.42, "正在扫描软件包目录与识别安装引擎...".to_string());
     let ctx = ScanContext {
         root: packages_dir,
         saved_map: &saved_map,
@@ -96,9 +118,14 @@ pub fn scan_packages_dir(packages_dir: &Path, saved: &SavedConfig, install_dir: 
     let mut items = Vec::new();
     collect_dir(&ctx, packages_dir, "默认", &mut items, 0);
 
+    on_progress(
+        0.72,
+        format!("已发现 {} 个文件，正在读取版本元数据...", items.len()),
+    );
     // 为文件名里尚未带版本号的软件包补充检测 PE 版本元数据（一次性批量查询，毫秒级）
     enrich_package_versions(&mut items, install_dir);
 
+    on_progress(0.88, "正在比对本机版本与安装状态...".to_string());
     // 结合补全后的安装包版本号与本机版本号，统一计算四态安装关系
     for item in &mut items {
         item.install_relation = compute_install_relation(
@@ -115,6 +142,7 @@ pub fn scan_packages_dir(packages_dir: &Path, saved: &SavedConfig, install_dir: 
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
 
+    on_progress(1.0, "扫描完成，正在汇总结果...".to_string());
     items
 }
 
