@@ -2,7 +2,10 @@
 name = "win-installer"
 version = "0.6.2"
 edition = "2021"
-description = "Windows 10/11 原生离线一键软件安装器"
+authors = ["qichengyu3"]
+license = "Apache-2.0"
+repository = "https://github.com/qichengyu3/panda-installer"
+description = "熊猫装机盒 — Windows 10/11 原生离线一键软件安装器"
 
 [dependencies]
 eframe = { version = "0.31", features = ["wgpu", "glow"] }

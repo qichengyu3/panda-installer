@@ -1,12 +1,21 @@
 # Cargo 编译产物
 /target/
 
-# 根目录打包出来的可执行文件与运行日志
+# 根目录打包出来的可执行文件、压缩包、运行日志与用户本机配置
 /*.exe
+/*.rar
+/*.zip
+/*.7z
 /install.log
+/startup-error.log
 /window.toml
+/apps.toml
+/reports/
+*.tmp
+*.part
+*冲突副本*
 
-# 避免把几百 MB 的离线安装包二进制提交进 Git 仓库
+# 避免把离线安装包二进制提交进 Git 仓库
 /packages/**/*.exe
 /packages/**/*.msi
 /packages/**/*.zip
