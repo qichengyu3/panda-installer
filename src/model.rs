@@ -106,8 +106,14 @@ pub struct SavedConfig {
     pub apply_install_dir: bool,
     #[serde(default = "default_true")]
     pub create_desktop_shortcut_for_zip: bool,
+    #[serde(default = "default_zip_concurrency")]
+    pub zip_concurrency: usize,
     #[serde(default)]
     pub apps: Vec<SavedAppEntry>,
+}
+
+pub fn default_zip_concurrency() -> usize {
+    2
 }
 
 /// 真实探测指定目录是否具备创建与写入权限（防止 D 盘为光驱、只读恢复分区或受权限保护时报错 os error 5）
@@ -181,6 +187,7 @@ impl Default for SavedConfig {
             install_dir: default_install_dir(),
             apply_install_dir: true,
             create_desktop_shortcut_for_zip: true,
+            zip_concurrency: default_zip_concurrency(),
             apps: Vec::new(),
         }
     }

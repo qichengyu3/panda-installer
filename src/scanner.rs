@@ -55,12 +55,14 @@ pub fn save_config(
     install_dir: &str,
     apply_install_dir: bool,
     create_shortcut: bool,
+    zip_concurrency: usize,
     items: &[AppItem],
 ) -> Result<(), String> {
     let cfg = SavedConfig {
         install_dir: install_dir.to_string(),
         apply_install_dir,
         create_desktop_shortcut_for_zip: create_shortcut,
+        zip_concurrency: zip_concurrency.clamp(1, 4),
         apps: items
             .iter()
             .map(|it| SavedAppEntry {

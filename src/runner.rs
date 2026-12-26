@@ -1,15 +1,16 @@
 use crate::desktop::{sanitize_filename, PANDA_MAIN_MARKER};
 use crate::model::{AppItem, InstallStatus, InstallerKind};
 use chrono::Local;
+use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -39,40 +40,67 @@ struct TaskRecord {
     reason: Option<String>,
 }
 
+struct SharedState {
+    success: usize,
+    failed: usize,
+    skipped: usize,
+    failed_details: Vec<(String, String)>,
+    task_records: Vec<TaskRecord>,
+    session_logs: Vec<String>,
+    pending_shortcuts: Vec<(String, PathBuf)>,
+}
+
+impl SharedState {
+    fn new() -> Self {
+        Self {
+            success: 0,
+            failed: 0,
+            skipped: 0,
+            failed_details: Vec::new(),
+            task_records: Vec::new(),
+            session_logs: Vec::new(),
+            pending_shortcuts: Vec::new(),
+        }
+    }
+}
+
 pub struct InstallHandle {
     pub rx: Receiver<WorkerEvent>,
-    pub skip_current: Arc<AtomicBool>,
+    /// 递增版本号式跳过控制：点击「跳过当前」时 +1，无多线程竞争
+    pub skip_gen: Arc<AtomicU64>,
     pub stop_all: Arc<AtomicBool>,
 }
 
+/// 启动双通道混合并发安装引擎：
+/// - 通道 A（ZIP 绿色包池）：按 `zip_concurrency`（1~4 线程）并行解压到各自独立目录，互不干扰
+/// - 通道 B（EXE / MSI 串行通道）：严格单线程顺序执行（杜绝 Windows msiexec 1618 全局锁冲突），
+///   但与 ZIP 解压通道完全并行推进
+/// - 快捷方式批量化：全部 ZIP 解压结束后，仅启动 1 次 PowerShell 批量创建所有桌面 .lnk（省掉十余次冷启动）
 pub fn start_install_queue(
     items: Vec<AppItem>,
     install_dir: String,
     apply_install_dir: bool,
     create_shortcut_for_zip: bool,
+    zip_concurrency: usize,
     log_file_path: PathBuf,
 ) -> InstallHandle {
     let (tx, rx) = mpsc::channel();
-    let skip_current = Arc::new(AtomicBool::new(false));
+    let skip_gen = Arc::new(AtomicU64::new(0));
     let stop_all = Arc::new(AtomicBool::new(false));
 
-    let skip_flag = Arc::clone(&skip_current);
+    let skip_flag = Arc::clone(&skip_gen);
     let stop_flag = Arc::clone(&stop_all);
+    let zip_threads = zip_concurrency.clamp(1, 4);
 
     thread::spawn(move || {
-        let mut success = 0usize;
-        let mut failed = 0usize;
-        let mut skipped = 0usize;
-        let mut failed_details: Vec<(String, String)> = Vec::new();
-        let mut task_records: Vec<TaskRecord> = Vec::new();
-        let mut session_logs: Vec<String> = Vec::new();
-
         let started_at = Local::now();
-        let log_path = log_file_path;
-        let target_root = Path::new(install_dir.trim());
+        let started_instant = Instant::now();
+        let shared = Arc::new(Mutex::new(SharedState::new()));
+        let log_path = Arc::new(log_file_path);
+        let target_root = PathBuf::from(install_dir.trim());
 
         #[cfg(target_os = "windows")]
-        let free_before = crate::model::win_pos::disk_space_for_path(target_root);
+        let free_before = crate::model::win_pos::disk_space_for_path(&target_root);
         #[cfg(not(target_os = "windows"))]
         let free_before: Option<(u64, u64)> = None;
 
@@ -86,260 +114,245 @@ pub fn start_install_queue(
             })
             .unwrap_or_default();
 
-        record_log(
+        // 拆分为 ZIP 并发队列 与 EXE/MSI 串行队列
+        let mut zip_items = VecDeque::new();
+        let mut installer_items = Vec::new();
+        for it in items {
+            if it.kind == InstallerKind::ZipPortable {
+                zip_items.push_back(it);
+            } else {
+                installer_items.push(it);
+            }
+        }
+        let total_tasks = zip_items.len() + installer_items.len();
+        let actual_zip_workers = zip_threads.min(zip_items.len().max(1));
+
+        log_shared(
             &tx,
             &log_path,
-            &mut session_logs,
+            &shared,
             format!(
-                "开始批量安装，共 {} 个任务，目标目录: {}{}",
-                items.len(),
+                "开始双通道批量安装：共 {} 项（ZIP {} 项 @ {} 并发 | EXE/MSI {} 项 @ 串行），目标目录: {}{}",
+                total_tasks,
+                zip_items.len(),
+                actual_zip_workers,
+                installer_items.len(),
                 install_dir,
                 space_note
             ),
         );
 
         // 先校验目标安装根目录可写，避免整批任务因盘符只读/无权限逐个失败
-        let needs_install_dir = items
-            .iter()
-            .any(|it| it.kind == InstallerKind::ZipPortable || apply_install_dir);
-        if needs_install_dir && !install_dir.trim().is_empty() && !crate::model::is_dir_writable(target_root)
+        let needs_install_dir = !zip_items.is_empty() || apply_install_dir;
+        if needs_install_dir
+            && !install_dir.trim().is_empty()
+            && !crate::model::is_dir_writable(&target_root)
         {
             let err_msg = format!(
                 "目标目录无写入权限或磁盘只读（{}），请点顶部「安装到」切换到其他可用磁盘",
                 target_root.display()
             );
-            record_log(&tx, &log_path, &mut session_logs, err_msg.clone());
-            let total = items.len();
-            for item in items {
-                failed_details.push((item.name.clone(), err_msg.clone()));
-                task_records.push(TaskRecord {
-                    name: item.name.clone(),
-                    kind: item.kind.label().to_string(),
-                    package_path: item.full_path.display().to_string(),
-                    silent_args: item.silent_args.clone(),
-                    outcome: "失败".to_string(),
-                    reason: Some(err_msg.clone()),
-                });
-                let _ = tx.send(WorkerEvent::ItemStatus {
-                    rel_path: item.rel_path,
-                    status: InstallStatus::Failed(err_msg.clone()),
-                });
+            log_shared(&tx, &log_path, &shared, err_msg.clone());
+            for item in zip_items.into_iter().chain(installer_items) {
+                record_outcome(&tx, &log_path, &shared, item, InstallOutcome::Failed(err_msg.clone()));
             }
-            let report_path = write_troubleshooting_report(
+            finish_and_report(
+                &tx,
                 &log_path,
+                &shared,
                 started_at,
+                started_instant,
                 &install_dir,
+                actual_zip_workers,
                 free_before,
                 free_before,
-                0,
-                total,
-                0,
-                &task_records,
-                &session_logs,
             );
-            let _ = tx.send(WorkerEvent::Finished {
-                success: 0,
-                failed: total,
-                skipped: 0,
-                failed_details,
-                report_path,
-            });
             return;
         }
 
-        for item in items {
-            if stop_flag.load(Ordering::SeqCst) {
-                task_records.push(TaskRecord {
-                    name: item.name.clone(),
-                    kind: item.kind.label().to_string(),
-                    package_path: item.full_path.display().to_string(),
-                    silent_args: item.silent_args.clone(),
-                    outcome: "跳过".to_string(),
-                    reason: Some("队列已停止".to_string()),
+        let mut handles = Vec::new();
+
+        // 通道 A：启动 ZIP 多线程并发解压池
+        if !zip_items.is_empty() {
+            let zip_queue = Arc::new(Mutex::new(zip_items));
+            for worker_idx in 0..actual_zip_workers {
+                let q = Arc::clone(&zip_queue);
+                let tx_w = tx.clone();
+                let lp_w = Arc::clone(&log_path);
+                let sh_w = Arc::clone(&shared);
+                let sk_w = Arc::clone(&skip_flag);
+                let st_w = Arc::clone(&stop_flag);
+                let dir_w = install_dir.clone();
+
+                let h = thread::spawn(move || {
+                    let _ = worker_idx;
+                    loop {
+                        let next_item = q.lock().ok().and_then(|mut guard| guard.pop_front());
+                        let Some(item) = next_item else {
+                            break;
+                        };
+                        if st_w.load(Ordering::SeqCst) {
+                            record_outcome(&tx_w, &lp_w, &sh_w, item, InstallOutcome::Stopped);
+                            continue;
+                        }
+
+                        let my_skip_gen = sk_w.load(Ordering::SeqCst);
+                        let _ = tx_w.send(WorkerEvent::ItemStatus {
+                            rel_path: item.rel_path.clone(),
+                            status: InstallStatus::Installing,
+                        });
+                        log_shared(
+                            &tx_w,
+                            &lp_w,
+                            &sh_w,
+                            format!("正在解压 [{}] ({})...", item.name, item.kind.label()),
+                        );
+
+                        let outcome = install_zip(
+                            &item,
+                            &dir_w,
+                            create_shortcut_for_zip,
+                            my_skip_gen,
+                            &sk_w,
+                            &st_w,
+                            &tx_w,
+                            &lp_w,
+                            &sh_w,
+                        );
+                        record_outcome(&tx_w, &lp_w, &sh_w, item, outcome);
+                    }
                 });
-                let _ = tx.send(WorkerEvent::ItemStatus {
-                    rel_path: item.rel_path.clone(),
-                    status: InstallStatus::Skipped,
-                });
-                skipped += 1;
-                continue;
+                handles.push(h);
             }
+        }
 
-            skip_flag.store(false, Ordering::SeqCst);
-            let _ = tx.send(WorkerEvent::ItemStatus {
-                rel_path: item.rel_path.clone(),
-                status: InstallStatus::Installing,
+        // 通道 B：EXE / MSI 严格串行线程（与 ZIP 池同时并行执行，但 EXE/MSI 彼此绝不抢锁）
+        if !installer_items.is_empty() {
+            let tx_e = tx.clone();
+            let lp_e = Arc::clone(&log_path);
+            let sh_e = Arc::clone(&shared);
+            let sk_e = Arc::clone(&skip_flag);
+            let st_e = Arc::clone(&stop_flag);
+            let dir_e = install_dir.clone();
+            let root_e = target_root.clone();
+
+            let h = thread::spawn(move || {
+                for item in installer_items {
+                    if st_e.load(Ordering::SeqCst) {
+                        record_outcome(&tx_e, &lp_e, &sh_e, item, InstallOutcome::Stopped);
+                        continue;
+                    }
+
+                    let my_skip_gen = sk_e.load(Ordering::SeqCst);
+                    let _ = tx_e.send(WorkerEvent::ItemStatus {
+                        rel_path: item.rel_path.clone(),
+                        status: InstallStatus::Installing,
+                    });
+                    log_shared(
+                        &tx_e,
+                        &lp_e,
+                        &sh_e,
+                        format!("正在安装 [{}] ({})...", item.name, item.kind.label()),
+                    );
+
+                    #[cfg(target_os = "windows")]
+                    let pre_space_err = if apply_install_dir {
+                        check_disk_space_for_item(&item, &root_e)
+                    } else {
+                        None
+                    };
+                    #[cfg(not(target_os = "windows"))]
+                    let pre_space_err: Option<String> = None;
+
+                    let outcome = if let Some(space_err) = pre_space_err {
+                        InstallOutcome::Failed(space_err)
+                    } else if item.kind == InstallerKind::Msi {
+                        install_msi(
+                            &item,
+                            &dir_e,
+                            apply_install_dir,
+                            my_skip_gen,
+                            &sk_e,
+                            &st_e,
+                            &tx_e,
+                            &lp_e,
+                            &sh_e,
+                        )
+                    } else {
+                        install_exe(
+                            &item,
+                            &dir_e,
+                            apply_install_dir,
+                            my_skip_gen,
+                            &sk_e,
+                            &st_e,
+                            &tx_e,
+                            &lp_e,
+                            &sh_e,
+                        )
+                    };
+                    record_outcome(&tx_e, &lp_e, &sh_e, item, outcome);
+                }
             });
-            record_log(
-                &tx,
-                &log_path,
-                &mut session_logs,
-                format!("正在安装 [{}] ({})...", item.name, item.kind.label()),
-            );
+            handles.push(h);
+        }
 
-            // 安装前检测磁盘剩余空间，空间不足直接给出明确中文原因并跳过损坏写入
-            #[cfg(target_os = "windows")]
-            let pre_space_err = if item.kind == InstallerKind::ZipPortable || apply_install_dir {
-                check_disk_space_for_item(&item, target_root)
-            } else {
-                None
-            };
-            #[cfg(not(target_os = "windows"))]
-            let pre_space_err: Option<String> = None;
+        // 等待所有并发通道执行完毕
+        for h in handles {
+            let _ = h.join();
+        }
 
-            let result = if let Some(space_err) = pre_space_err {
-                InstallOutcome::Failed(space_err)
-            } else {
-                match item.kind {
-                    InstallerKind::ZipPortable => install_zip(
-                        &item,
-                        &install_dir,
-                        create_shortcut_for_zip,
-                        &skip_flag,
-                        &stop_flag,
+        // 一次性批量创建全部 ZIP 桌面快捷方式（将 N 次 PowerShell 冷启动合并为 1 次）
+        if create_shortcut_for_zip {
+            let shortcuts: Vec<(String, PathBuf)> = shared
+                .lock()
+                .map(|mut s| std::mem::take(&mut s.pending_shortcuts))
+                .unwrap_or_default();
+            if !shortcuts.is_empty() {
+                log_shared(
+                    &tx,
+                    &log_path,
+                    &shared,
+                    format!("正在批量创建 {} 个桌面快捷方式...", shortcuts.len()),
+                );
+                match create_desktop_shortcuts_batch(&shortcuts) {
+                    Ok(ok_cnt) => log_shared(
                         &tx,
                         &log_path,
-                        &mut session_logs,
+                        &shared,
+                        format!("批量创建桌面快捷方式完成（共 {} 个）", ok_cnt),
                     ),
-                    InstallerKind::Msi => install_msi(
-                        &item,
-                        &install_dir,
-                        apply_install_dir,
-                        &skip_flag,
-                        &stop_flag,
+                    Err(e) => log_shared(
                         &tx,
                         &log_path,
-                        &mut session_logs,
+                        &shared,
+                        format!("批量创建桌面快捷方式部分失败（不影响使用）: {}", e),
                     ),
-                    _ => install_exe(
-                        &item,
-                        &install_dir,
-                        apply_install_dir,
-                        &skip_flag,
-                        &stop_flag,
-                        &tx,
-                        &log_path,
-                        &mut session_logs,
-                    ),
-                }
-            };
-
-            match result {
-                InstallOutcome::Success => {
-                    success += 1;
-                    record_log(
-                        &tx,
-                        &log_path,
-                        &mut session_logs,
-                        format!("[{}] 安装成功", item.name),
-                    );
-                    task_records.push(TaskRecord {
-                        name: item.name.clone(),
-                        kind: item.kind.label().to_string(),
-                        package_path: item.full_path.display().to_string(),
-                        silent_args: item.silent_args.clone(),
-                        outcome: "成功".to_string(),
-                        reason: None,
-                    });
-                    let _ = tx.send(WorkerEvent::ItemStatus {
-                        rel_path: item.rel_path,
-                        status: InstallStatus::Success,
-                    });
-                }
-                InstallOutcome::Skipped => {
-                    skipped += 1;
-                    record_log(
-                        &tx,
-                        &log_path,
-                        &mut session_logs,
-                        format!("[{}] 已手动跳过", item.name),
-                    );
-                    task_records.push(TaskRecord {
-                        name: item.name.clone(),
-                        kind: item.kind.label().to_string(),
-                        package_path: item.full_path.display().to_string(),
-                        silent_args: item.silent_args.clone(),
-                        outcome: "跳过".to_string(),
-                        reason: Some("手动跳过".to_string()),
-                    });
-                    let _ = tx.send(WorkerEvent::ItemStatus {
-                        rel_path: item.rel_path,
-                        status: InstallStatus::Skipped,
-                    });
-                }
-                InstallOutcome::Failed(msg) => {
-                    failed += 1;
-                    record_log(
-                        &tx,
-                        &log_path,
-                        &mut session_logs,
-                        format!("[{}] 安装失败: {}", item.name, msg),
-                    );
-                    failed_details.push((item.name.clone(), msg.clone()));
-                    task_records.push(TaskRecord {
-                        name: item.name.clone(),
-                        kind: item.kind.label().to_string(),
-                        package_path: item.full_path.display().to_string(),
-                        silent_args: item.silent_args.clone(),
-                        outcome: "失败".to_string(),
-                        reason: Some(msg.clone()),
-                    });
-                    let _ = tx.send(WorkerEvent::ItemStatus {
-                        rel_path: item.rel_path,
-                        status: InstallStatus::Failed(msg),
-                    });
                 }
             }
         }
 
         #[cfg(target_os = "windows")]
-        let free_after = crate::model::win_pos::disk_space_for_path(target_root);
+        let free_after = crate::model::win_pos::disk_space_for_path(&target_root);
         #[cfg(not(target_os = "windows"))]
         let free_after: Option<(u64, u64)> = None;
 
-        record_log(
+        finish_and_report(
             &tx,
             &log_path,
-            &mut session_logs,
-            format!(
-                "全部任务结束：成功 {}，失败 {}，跳过 {}",
-                success, failed, skipped
-            ),
-        );
-
-        let report_path = write_troubleshooting_report(
-            &log_path,
+            &shared,
             started_at,
+            started_instant,
             &install_dir,
+            actual_zip_workers,
             free_before,
             free_after,
-            success,
-            failed,
-            skipped,
-            &task_records,
-            &session_logs,
         );
-        if let Some(ref rp) = report_path {
-            record_log(
-                &tx,
-                &log_path,
-                &mut session_logs,
-                format!("已生成独立排查报告: {}", rp.display()),
-            );
-        }
-
-        let _ = tx.send(WorkerEvent::Finished {
-            success,
-            failed,
-            skipped,
-            failed_details,
-            report_path,
-        });
     });
 
     InstallHandle {
         rx,
-        skip_current,
+        skip_gen,
         stop_all,
     }
 }
@@ -347,7 +360,159 @@ pub fn start_install_queue(
 enum InstallOutcome {
     Success,
     Skipped,
+    Stopped,
     Failed(String),
+}
+
+fn record_outcome(
+    tx: &Sender<WorkerEvent>,
+    log_path: &Path,
+    shared: &Arc<Mutex<SharedState>>,
+    item: AppItem,
+    outcome: InstallOutcome,
+) {
+    match outcome {
+        InstallOutcome::Success => {
+            if let Ok(mut st) = shared.lock() {
+                st.success += 1;
+                st.task_records.push(TaskRecord {
+                    name: item.name.clone(),
+                    kind: item.kind.label().to_string(),
+                    package_path: item.full_path.display().to_string(),
+                    silent_args: item.silent_args.clone(),
+                    outcome: "成功".to_string(),
+                    reason: None,
+                });
+            }
+            log_shared(tx, log_path, shared, format!("[{}] 安装成功", item.name));
+            let _ = tx.send(WorkerEvent::ItemStatus {
+                rel_path: item.rel_path,
+                status: InstallStatus::Success,
+            });
+        }
+        InstallOutcome::Skipped | InstallOutcome::Stopped => {
+            let reason_str = if matches!(outcome, InstallOutcome::Stopped) {
+                "队列已停止"
+            } else {
+                "手动跳过"
+            };
+            if let Ok(mut st) = shared.lock() {
+                st.skipped += 1;
+                st.task_records.push(TaskRecord {
+                    name: item.name.clone(),
+                    kind: item.kind.label().to_string(),
+                    package_path: item.full_path.display().to_string(),
+                    silent_args: item.silent_args.clone(),
+                    outcome: "跳过".to_string(),
+                    reason: Some(reason_str.to_string()),
+                });
+            }
+            log_shared(
+                tx,
+                log_path,
+                shared,
+                format!("[{}] 已{}", item.name, reason_str),
+            );
+            let _ = tx.send(WorkerEvent::ItemStatus {
+                rel_path: item.rel_path,
+                status: InstallStatus::Skipped,
+            });
+        }
+        InstallOutcome::Failed(msg) => {
+            if let Ok(mut st) = shared.lock() {
+                st.failed += 1;
+                st.failed_details.push((item.name.clone(), msg.clone()));
+                st.task_records.push(TaskRecord {
+                    name: item.name.clone(),
+                    kind: item.kind.label().to_string(),
+                    package_path: item.full_path.display().to_string(),
+                    silent_args: item.silent_args.clone(),
+                    outcome: "失败".to_string(),
+                    reason: Some(msg.clone()),
+                });
+            }
+            log_shared(
+                tx,
+                log_path,
+                shared,
+                format!("[{}] 安装失败: {}", item.name, msg),
+            );
+            let _ = tx.send(WorkerEvent::ItemStatus {
+                rel_path: item.rel_path,
+                status: InstallStatus::Failed(msg),
+            });
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_and_report(
+    tx: &Sender<WorkerEvent>,
+    log_path: &Path,
+    shared: &Arc<Mutex<SharedState>>,
+    started_at: chrono::DateTime<Local>,
+    started_instant: Instant,
+    install_dir: &str,
+    zip_workers: usize,
+    free_before: Option<(u64, u64)>,
+    free_after: Option<(u64, u64)>,
+) {
+    let elapsed_secs = started_instant.elapsed().as_secs_f64();
+    let (success, failed, skipped) = shared
+        .lock()
+        .map(|s| (s.success, s.failed, s.skipped))
+        .unwrap_or((0, 0, 0));
+
+    log_shared(
+        tx,
+        log_path,
+        shared,
+        format!(
+            "全部任务结束（耗时 {:.1} 秒）：成功 {}，失败 {}，跳过 {}",
+            elapsed_secs, success, failed, skipped
+        ),
+    );
+
+    let (records, logs, failed_details) = if let Ok(mut s) = shared.lock() {
+        (
+            std::mem::take(&mut s.task_records),
+            s.session_logs.clone(),
+            std::mem::take(&mut s.failed_details),
+        )
+    } else {
+        (Vec::new(), Vec::new(), Vec::new())
+    };
+
+    let report_path = write_troubleshooting_report(
+        log_path,
+        started_at,
+        elapsed_secs,
+        install_dir,
+        zip_workers,
+        free_before,
+        free_after,
+        success,
+        failed,
+        skipped,
+        &records,
+        &logs,
+    );
+    if let Some(ref rp) = report_path {
+        log_shared(
+            tx,
+            log_path,
+            shared,
+            format!("已生成独立排查报告: {}", rp.display()),
+        );
+    }
+
+    let _ = tx.send(WorkerEvent::Finished {
+        success,
+        failed,
+        skipped,
+        failed_details,
+        report_path,
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -355,11 +520,12 @@ fn install_msi(
     item: &AppItem,
     install_dir: &str,
     apply_install_dir: bool,
-    skip_flag: &Arc<AtomicBool>,
+    my_skip_gen: u64,
+    skip_gen: &Arc<AtomicU64>,
     stop_flag: &Arc<AtomicBool>,
     tx: &Sender<WorkerEvent>,
     log_path: &Path,
-    session_logs: &mut Vec<String>,
+    shared: &Arc<Mutex<SharedState>>,
 ) -> InstallOutcome {
     let mut cmd = Command::new("msiexec");
     cmd.arg("/i").arg(&item.full_path);
@@ -374,7 +540,6 @@ fn install_msi(
         && !upper_args.contains("APPLICATIONFOLDER=")
     {
         let target = PathBuf::from(install_dir.trim()).join(sanitize_filename(&item.name));
-        // MSI 规范要求属性赋值中的含空格路径仅包裹右侧值：INSTALLDIR="D:\Software\My App"
         msi_dir_raw = Some(format!("INSTALLDIR=\"{}\"", target.display()));
     }
 
@@ -395,10 +560,10 @@ fn install_msi(
         display_parts.push(raw_dir.clone());
     }
 
-    record_log(
+    log_shared(
         tx,
         log_path,
-        session_logs,
+        shared,
         format!(
             "执行命令: msiexec /i \"{}\" {}",
             item.full_path.display(),
@@ -414,7 +579,7 @@ fn install_msi(
     cmd.stdout(Stdio::null()).stderr(Stdio::null());
 
     match cmd.spawn() {
-        Ok(child) => wait_child(child, skip_flag, stop_flag),
+        Ok(child) => wait_child(child, my_skip_gen, skip_gen, stop_flag),
         Err(e) => InstallOutcome::Failed(format!("无法启动 msiexec: {}", explain_io_error(&e))),
     }
 }
@@ -424,11 +589,12 @@ fn install_exe(
     item: &AppItem,
     install_dir: &str,
     apply_install_dir: bool,
-    skip_flag: &Arc<AtomicBool>,
+    my_skip_gen: u64,
+    skip_gen: &Arc<AtomicU64>,
     stop_flag: &Arc<AtomicBool>,
     tx: &Sender<WorkerEvent>,
     log_path: &Path,
-    session_logs: &mut Vec<String>,
+    shared: &Arc<Mutex<SharedState>>,
 ) -> InstallOutcome {
     let mut cmd = Command::new(&item.full_path);
     let extra_args = split_args(&item.silent_args);
@@ -436,16 +602,13 @@ fn install_exe(
     let mut inno_dir_raw: Option<String> = None;
     let mut nsis_dir_raw: Option<String> = None;
 
-    // 按安装引擎自动拼接安装目录参数（仅当用户未在静默参数中手动指定时）
     if apply_install_dir && !install_dir.trim().is_empty() && !item.silent_args.trim().is_empty() {
         let target = PathBuf::from(install_dir.trim()).join(sanitize_filename(&item.name));
         match item.kind {
             InstallerKind::InnoSetup if !upper_args.contains("/DIR=") => {
-                // Inno Setup 官方语法：/DIR="D:\Software\App Name"
                 inno_dir_raw = Some(format!("/DIR=\"{}\"", target.display()));
             }
             InstallerKind::Nsis if !upper_args.contains("/D=") => {
-                // NSIS 规定 /D= 必须在命令行最后，且不能带引号
                 nsis_dir_raw = Some(format!("/D={}", target.display()));
             }
             _ => {}
@@ -492,10 +655,10 @@ fn install_exe(
     }
     let full_args_display = full_args_parts.join(" ");
 
-    record_log(
+    log_shared(
         tx,
         log_path,
-        session_logs,
+        shared,
         format!(
             "执行命令: \"{}\" {}",
             item.full_path.display(),
@@ -509,19 +672,19 @@ fn install_exe(
     }
 
     match cmd.spawn() {
-        Ok(child) => wait_child(child, skip_flag, stop_flag),
+        Ok(child) => wait_child(child, my_skip_gen, skip_gen, stop_flag),
         Err(e) if e.raw_os_error() == Some(740) => {
-            // 需要管理员提权时，自动通过 PowerShell RunAs 触发 UAC 启动
-            record_log(
+            log_shared(
                 tx,
                 log_path,
-                session_logs,
+                shared,
                 format!("[{}] 需要管理员权限，正在触发 UAC 提权安装...", item.name),
             );
             spawn_elevated_exe(
                 &item.full_path,
                 &full_args_display,
-                skip_flag,
+                my_skip_gen,
+                skip_gen,
                 stop_flag,
             )
         }
@@ -532,7 +695,8 @@ fn install_exe(
 fn spawn_elevated_exe(
     exe_path: &Path,
     arg_line: &str,
-    skip_flag: &Arc<AtomicBool>,
+    my_skip_gen: u64,
+    skip_gen: &Arc<AtomicU64>,
     stop_flag: &Arc<AtomicBool>,
 ) -> InstallOutcome {
     let safe_path = exe_path.display().to_string().replace('\'', "''");
@@ -555,18 +719,24 @@ fn spawn_elevated_exe(
     cmd.creation_flags(CREATE_NO_WINDOW);
 
     match cmd.spawn() {
-        Ok(child) => wait_child(child, skip_flag, stop_flag),
+        Ok(child) => wait_child(child, my_skip_gen, skip_gen, stop_flag),
         Err(e) => InstallOutcome::Failed(format!("提权启动失败: {}", e)),
     }
 }
 
 fn wait_child(
     mut child: Child,
-    skip_flag: &Arc<AtomicBool>,
+    my_skip_gen: u64,
+    skip_gen: &Arc<AtomicU64>,
     stop_flag: &Arc<AtomicBool>,
 ) -> InstallOutcome {
     loop {
-        if skip_flag.load(Ordering::SeqCst) || stop_flag.load(Ordering::SeqCst) {
+        if stop_flag.load(Ordering::SeqCst) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return InstallOutcome::Stopped;
+        }
+        if skip_gen.load(Ordering::SeqCst) != my_skip_gen {
             let _ = child.kill();
             let _ = child.wait();
             return InstallOutcome::Skipped;
@@ -575,14 +745,13 @@ fn wait_child(
         match child.try_wait() {
             Ok(Some(status)) => {
                 let code = status.code().unwrap_or(-1);
-                // Windows 安装程序常见成功退出码：0（成功）、3010（成功但需重启）、1641（成功并触发重启）
                 if code == 0 || code == 3010 || code == 1641 {
                     return InstallOutcome::Success;
                 } else {
                     return InstallOutcome::Failed(explain_exit_code(code));
                 }
             }
-            Ok(None) => thread::sleep(Duration::from_millis(150)),
+            Ok(None) => thread::sleep(Duration::from_millis(120)),
             Err(e) => return InstallOutcome::Failed(format!("等待进程异常: {}", e)),
         }
     }
@@ -593,11 +762,12 @@ fn install_zip(
     item: &AppItem,
     portable_dir: &str,
     create_shortcut: bool,
-    skip_flag: &Arc<AtomicBool>,
+    my_skip_gen: u64,
+    skip_gen: &Arc<AtomicU64>,
     stop_flag: &Arc<AtomicBool>,
     tx: &Sender<WorkerEvent>,
     log_path: &Path,
-    session_logs: &mut Vec<String>,
+    shared: &Arc<Mutex<SharedState>>,
 ) -> InstallOutcome {
     let safe_folder = sanitize_filename(&item.name);
     let target_dir = PathBuf::from(portable_dir).join(&safe_folder);
@@ -609,16 +779,18 @@ fn install_zip(
         ));
     }
 
-    record_log(
+    log_shared(
         tx,
         log_path,
-        session_logs,
-        format!("正在解压到: {}", target_dir.display()),
+        shared,
+        format!("[{}] 解压目标: {}", item.name, target_dir.display()),
     );
 
     let file = match File::open(&item.full_path) {
         Ok(f) => f,
-        Err(e) => return InstallOutcome::Failed(format!("打开压缩包失败: {}", explain_io_error(&e))),
+        Err(e) => {
+            return InstallOutcome::Failed(format!("打开压缩包失败: {}", explain_io_error(&e)))
+        }
     };
 
     let mut archive = match zip::ZipArchive::new(file) {
@@ -626,7 +798,7 @@ fn install_zip(
         Err(e) => return InstallOutcome::Failed(format!("ZIP 文件损坏或格式不支持: {}", e)),
     };
 
-    // 精确累计 ZIP 解压后实际所需字节数，与目标盘剩余空间比对，空间不足立即明确提示
+    // 精确累计 ZIP 解压后实际所需字节数，与目标盘剩余空间比对
     let mut unpacked_total: u64 = 0;
     for i in 0..archive.len() {
         if let Ok(entry) = archive.by_index_raw(i) {
@@ -646,10 +818,13 @@ fn install_zip(
     }
 
     let mut exe_candidates: Vec<PathBuf> = Vec::new();
-    let mut copy_buf = vec![0u8; 256 * 1024];
+    let mut copy_buf = vec![0u8; 512 * 1024];
 
     for i in 0..archive.len() {
-        if skip_flag.load(Ordering::SeqCst) || stop_flag.load(Ordering::SeqCst) {
+        if stop_flag.load(Ordering::SeqCst) {
+            return InstallOutcome::Stopped;
+        }
+        if skip_gen.load(Ordering::SeqCst) != my_skip_gen {
             return InstallOutcome::Skipped;
         }
         let mut entry = match archive.by_index(i) {
@@ -668,7 +843,6 @@ fn install_zip(
             if let Some(parent) = out_path.parent() {
                 let _ = fs::create_dir_all(parent);
             }
-            // 覆盖解压时，若 Windows 目标旧文件带 FILE_ATTRIBUTE_READONLY 只读属性先解除，避免 os error 5
             #[cfg(target_os = "windows")]
             if let Ok(meta) = fs::metadata(&out_path) {
                 let mut perms = meta.permissions();
@@ -678,27 +852,26 @@ fn install_zip(
                     let _ = fs::set_permissions(&out_path, perms);
                 }
             }
-            let mut out_file = match File::create(&out_path) {
+            let out_file = match File::create(&out_path) {
                 Ok(f) => f,
-                Err(e) => return InstallOutcome::Failed(format!("写入文件失败: {}", explain_io_error(&e))),
+                Err(e) => {
+                    return InstallOutcome::Failed(format!("写入文件失败: {}", explain_io_error(&e)))
+                }
             };
-            loop {
-                if skip_flag.load(Ordering::SeqCst) || stop_flag.load(Ordering::SeqCst) {
-                    return InstallOutcome::Skipped;
-                }
-                match entry.read(&mut copy_buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        if let Err(e) = out_file.write_all(&copy_buf[..n]) {
-                            return InstallOutcome::Failed(format!(
-                                "解压写入失败: {}",
-                                explain_io_error(&e)
-                            ));
-                        }
-                    }
-                    Err(e) => return InstallOutcome::Failed(format!("解压读取失败: {}", e)),
-                }
+            // 大文件套 512KB 写缓冲减少虚拟磁盘系统调用次数；小文件直接写出零额外分配
+            let entry_size = entry.size();
+            let write_res = if entry_size >= 64 * 1024 {
+                let mut writer = BufWriter::with_capacity(512 * 1024, out_file);
+                copy_zip_entry(&mut entry, &mut writer, &mut copy_buf, my_skip_gen, skip_gen, stop_flag)
+                    .and_then(|()| writer.flush().map_err(|e| InstallOutcome::Failed(format!("刷盘写入失败: {}", explain_io_error(&e)))))
+            } else {
+                let mut writer = out_file;
+                copy_zip_entry(&mut entry, &mut writer, &mut copy_buf, my_skip_gen, skip_gen, stop_flag)
+            };
+            if let Err(early_outcome) = write_res {
+                return early_outcome;
             }
+
             if out_path
                 .extension()
                 .and_then(|s| s.to_str())
@@ -726,25 +899,43 @@ fn install_zip(
 
     if create_shortcut {
         if let Some(exe_path) = main_exe {
-            if let Err(e) = create_desktop_shortcut(&item.name, &exe_path) {
-                record_log(
-                    tx,
-                    log_path,
-                    session_logs,
-                    format!("创建桌面快捷方式失败（不影响使用）: {}", e),
-                );
-            } else {
-                record_log(
-                    tx,
-                    log_path,
-                    session_logs,
-                    format!("已创建桌面快捷方式: {}.lnk", sanitize_filename(&item.name)),
-                );
+            if let Ok(mut st) = shared.lock() {
+                st.pending_shortcuts.push((item.name.clone(), exe_path));
             }
         }
     }
 
     InstallOutcome::Success
+}
+
+fn copy_zip_entry<R: Read, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    buf: &mut [u8],
+    my_skip_gen: u64,
+    skip_gen: &Arc<AtomicU64>,
+    stop_flag: &Arc<AtomicBool>,
+) -> Result<(), InstallOutcome> {
+    loop {
+        if stop_flag.load(Ordering::SeqCst) {
+            return Err(InstallOutcome::Stopped);
+        }
+        if skip_gen.load(Ordering::SeqCst) != my_skip_gen {
+            return Err(InstallOutcome::Skipped);
+        }
+        match reader.read(buf) {
+            Ok(0) => return Ok(()),
+            Ok(n) => {
+                if let Err(e) = writer.write_all(&buf[..n]) {
+                    return Err(InstallOutcome::Failed(format!(
+                        "解压写入失败: {}",
+                        explain_io_error(&e)
+                    )));
+                }
+            }
+            Err(e) => return Err(InstallOutcome::Failed(format!("解压读取失败: {}", e))),
+        }
+    }
 }
 
 /// 智能挑选 ZIP 中最可能是主程序的 .exe（避开 Uninstall/Update/CrashHelper 等辅助程序）
@@ -781,52 +972,62 @@ fn pick_best_exe(target_dir: &Path, app_name: &str, candidates: &[PathBuf]) -> O
                 .map(|r| r.components().count())
                 .unwrap_or(10);
             let is_bad = bad_tokens.iter().any(|t| stem.contains(t));
-            let name_match = stem == name_low || stem.contains(&name_low) || name_low.contains(&stem);
+            let name_match =
+                stem == name_low || stem.contains(&name_low) || name_low.contains(&stem);
             let size = fs::metadata(p).map(|m| m.len()).unwrap_or(0);
 
-            (
-                !is_bad,
-                name_match,
-                std::cmp::Reverse(depth),
-                size,
-            )
+            (!is_bad, name_match, std::cmp::Reverse(depth), size)
         })
         .cloned()
 }
 
-fn create_desktop_shortcut(name: &str, target_exe: &Path) -> Result<(), String> {
-    let clean_name = sanitize_filename(name);
-    let safe_name = clean_name.replace('\'', "''");
-    let safe_target = target_exe.display().to_string().replace('\'', "''");
-    let work_dir = target_exe
-        .parent()
-        .map(|p| p.display().to_string())
-        .unwrap_or_default()
-        .replace('\'', "''");
-
-    let script = format!(
+/// 一次性调用 1 次 PowerShell COM 批量创建所有 ZIP 桌面快捷方式（避免 N 次冷启动浪费几十秒）
+fn create_desktop_shortcuts_batch(entries: &[(String, PathBuf)]) -> Result<usize, String> {
+    if entries.is_empty() {
+        return Ok(0);
+    }
+    let mut script = String::from(
         "$ws = New-Object -ComObject WScript.Shell; \
          $desk = [Environment]::GetFolderPath('Desktop'); \
-         $lnk = $ws.CreateShortcut((Join-Path $desk '{}.lnk')); \
-         $lnk.TargetPath = '{}'; \
-         $lnk.WorkingDirectory = '{}'; \
-         $lnk.Save()",
-        safe_name, safe_target, work_dir
+         $ok = 0;\n",
     );
+    for (name, target_exe) in entries {
+        let clean_name = sanitize_filename(name).replace('\'', "''");
+        let safe_target = target_exe.display().to_string().replace('\'', "''");
+        let work_dir = target_exe
+            .parent()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default()
+            .replace('\'', "''");
+        script.push_str(&format!(
+            "try {{ \
+               $lnk = $ws.CreateShortcut((Join-Path $desk '{}.lnk')); \
+               $lnk.TargetPath = '{}'; \
+               $lnk.WorkingDirectory = '{}'; \
+               $lnk.Save(); \
+               $ok++ \
+             }} catch {{}}\n",
+            clean_name, safe_target, work_dir
+        ));
+    }
+    script.push_str("Write-Output $ok");
 
     let mut cmd = Command::new("powershell");
     cmd.args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script]);
     #[cfg(target_os = "windows")]
     cmd.creation_flags(CREATE_NO_WINDOW);
 
-    let status = cmd
-        .status()
+    let output = cmd
+        .output()
         .map_err(|e| format!("调用 PowerShell 失败: {}", e))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("PowerShell 返回非零状态: {:?}", status.code()))
+    if !output.status.success() {
+        return Err(format!("PowerShell 返回非零状态: {:?}", output.status.code()));
     }
+    let ok_cnt = String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse::<usize>()
+        .unwrap_or(entries.len());
+    Ok(ok_cnt)
 }
 
 /// 简单命令行参数分割（支持双引号包裹含空格的参数）
@@ -855,14 +1056,10 @@ fn split_args(input: &str) -> Vec<String> {
 #[cfg(target_os = "windows")]
 fn check_disk_space_for_item(item: &AppItem, target_root: &Path) -> Option<String> {
     let (avail, _) = crate::model::win_pos::disk_space_for_path(target_root)?;
-    // EXE/MSI 安装包预估至少需要安装包体积 2 倍 + 64MB 缓冲；ZIP 在 install_zip 里再做精确校验
-    let min_needed = if item.kind == InstallerKind::ZipPortable {
-        item.size_bytes.saturating_add(32 * 1024 * 1024)
-    } else {
-        item.size_bytes
-            .saturating_mul(2)
-            .saturating_add(64 * 1024 * 1024)
-    };
+    let min_needed = item
+        .size_bytes
+        .saturating_mul(2)
+        .saturating_add(64 * 1024 * 1024);
     if avail < min_needed {
         Some(format!(
             "磁盘空间不足：目标盘仅剩 {}，安装 [{}] 预计至少需要 {}，请换盘或清理磁盘",
@@ -899,7 +1096,10 @@ fn explain_exit_code(code: i32) -> String {
         1619 => "安装包无法打开或已损坏 (退出码 1619)".to_string(),
         1625 => "系统策略禁止安装此包 (退出码 1625)".to_string(),
         1638 => "本机已安装该软件的另一版本，请先卸载旧版 (退出码 1638)".to_string(),
-        _ => format!("安装程序返回非零退出码 {}（可清空静默参数改为手动界面安装排查）", code),
+        _ => format!(
+            "安装程序返回非零退出码 {}（可清空静默参数改为手动界面安装排查）",
+            code
+        ),
     }
 }
 
@@ -907,7 +1107,9 @@ fn explain_exit_code(code: i32) -> String {
 fn write_troubleshooting_report(
     log_path: &Path,
     started_at: chrono::DateTime<Local>,
+    elapsed_secs: f64,
     install_dir: &str,
+    zip_workers: usize,
     free_before: Option<(u64, u64)>,
     free_after: Option<(u64, u64)>,
     success: usize,
@@ -937,9 +1139,11 @@ fn write_troubleshooting_report(
     ));
     out.push_str("======================================================================\r\n");
     out.push_str(&format!(
-        "开始时间: {}\r\n结束时间: {}\r\n系统版本: Windows Build {}\r\n目标目录: {}\r\n",
+        "开始时间: {}\r\n结束时间: {}\r\n总耗时: {:.1} 秒\r\n并发设置: ZIP {} 线程并行 + EXE/MSI 串行通道\r\n系统版本: Windows Build {}\r\n目标目录: {}\r\n",
         started_at.format("%Y-%m-%d %H:%M:%S"),
         Local::now().format("%Y-%m-%d %H:%M:%S"),
+        elapsed_secs,
+        zip_workers,
         os_build,
         install_dir
     ));
@@ -1010,17 +1214,19 @@ fn write_troubleshooting_report(
     fs::write(&report_path, out).ok().map(|()| report_path)
 }
 
-fn record_log(
+fn log_shared(
     tx: &Sender<WorkerEvent>,
     log_path: &Path,
-    session_logs: &mut Vec<String>,
+    shared: &Arc<Mutex<SharedState>>,
     msg: String,
 ) {
     let ts = Local::now().format("%H:%M:%S");
     let line = format!("[{}] {}", ts, msg);
-    session_logs.push(line.clone());
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(log_path) {
-        let _ = writeln!(f, "{}", line);
+    if let Ok(mut st) = shared.lock() {
+        st.session_logs.push(line.clone());
+        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(log_path) {
+            let _ = writeln!(f, "{}", line);
+        }
     }
     let _ = tx.send(WorkerEvent::Log(line));
 }

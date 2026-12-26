@@ -82,6 +82,7 @@ pub struct InstallerApp {
     install_dir: String,
     apply_install_dir: bool,
     create_shortcut_for_zip: bool,
+    zip_concurrency: usize,
     items: Vec<AppItem>,
     pkg_scan_gen: u64,
     pkg_scan_rx: Option<Receiver<(u64, Vec<AppItem>)>>,
@@ -163,6 +164,7 @@ impl InstallerApp {
             install_dir: valid_install_dir,
             apply_install_dir: saved.apply_install_dir,
             create_shortcut_for_zip: saved.create_desktop_shortcut_for_zip,
+            zip_concurrency: saved.zip_concurrency.clamp(1, 4),
             items: Vec::new(),
             pkg_scan_gen: 0,
             pkg_scan_rx: None,
@@ -316,6 +318,7 @@ impl InstallerApp {
             &self.install_dir,
             self.apply_install_dir,
             self.create_shortcut_for_zip,
+            self.zip_concurrency,
             &self.items,
         ) {
             Ok(()) => {
@@ -350,7 +353,10 @@ impl InstallerApp {
 
         self.total_to_install = selected_items.len();
         self.completed_count = 0;
-        self.toast_msg = Some("正在逐个静默安装...".to_string());
+        self.toast_msg = Some(format!(
+            "双通道加速安装中（ZIP {} 并发 + EXE 串行）...",
+            self.zip_concurrency
+        ));
         self.show_logs = true;
 
         let log_path = self
@@ -364,6 +370,7 @@ impl InstallerApp {
             self.install_dir.clone(),
             self.apply_install_dir,
             self.create_shortcut_for_zip,
+            self.zip_concurrency,
             log_path,
         );
         self.worker = Some(handle);
@@ -1063,6 +1070,19 @@ impl InstallerApp {
                                 self.create_shortcut_for_zip = !self.create_shortcut_for_zip;
                             }
 
+                            if capsule_chip(
+                                ui,
+                                &format!("并发解压: {}线程", self.zip_concurrency),
+                                self.zip_concurrency > 1,
+                            )
+                            .on_hover_text(
+                                "点击切换 ZIP 并发解压线程数（1~4；虚拟机建议 2，物理 NVMe 建议 3~4；EXE/MSI 自动独立串行防冲突）",
+                            )
+                            .clicked()
+                            {
+                                self.zip_concurrency = (self.zip_concurrency % 4) + 1;
+                            }
+
                             let missing_ver_cnt = self
                                 .items
                                 .iter()
@@ -1675,7 +1695,7 @@ impl InstallerApp {
                 }
             } else if let Some(handle) = &self.worker {
                 if capsule_chip(ui, "跳过当前", true).clicked() {
-                    handle.skip_current.store(true, Ordering::SeqCst);
+                    handle.skip_gen.fetch_add(1, Ordering::SeqCst);
                 }
                 if danger_pill(ui, "停止队列").clicked() {
                     handle.stop_all.store(true, Ordering::SeqCst);
