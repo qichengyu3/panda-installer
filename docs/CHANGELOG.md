@@ -4,6 +4,23 @@
 
 ---
 
+## v1.0.3（两阶段高稳调度 + Batch 1B 全部落地）
+
+**基线提交**：`a7e0da1`（`feat(v1.0.2): Batch 1A stability fixes, 2MB engine probe, and runner/ui modularization`）
+
+### 1. 两阶段安装调度与同盘暂存（RCA 根治方案）
+- **两阶段调度（`src/runner.rs`）**：将原先 ZIP 并发解压与 EXE/MSI 并行跑的模式升级为**阶段 1（ZIP 并发解压池全部完成）→ 阶段 2（EXE/MSI 串行安装 + ZIP 套壳安装包）→ 阶段 3（每批 20 个分批建快捷方式）**，彻底避免低配虚拟机磁盘 I/O 与 Defender 实时锁文件冲突导致的 NSIS 退出码 2。
+- **同盘 `.panda-stage` 暂存目录（`src/runner/zip_engine.rs`）**：套壳 ZIP 优先解压到目标安装目录内部的 `.panda-stage/<pid>-<seq>`（与目标安装盘同盘，不爆 C 盘 `%TEMP%`）；仅当目标目录为空或不可写时才安全回退 `%TEMP%\panda-installer-stage`，任务结束/中止自动清理子目录与空的 `.panda-stage`。
+
+### 2. Batch 1B 五项企业级增强全部落地
+- **P0-5 全局安装目录去版本号 + 旧目录兼容（`src/model.rs` / `src/scanner.rs` / `src/runner/`）**：ZIP 绿色包、EXE（`/DIR=`、`/D=`）、MSI 与装后核验统一采用 `install_subdir_name`（去除版本号段，如 `Telegram-v7.4.4` → `Telegram`）；`src/scanner.rs` 保留对老用户已有带版本号目录（如 `D:\Software\Telegram-v7.4.4`）的兼容识别，并忽略 `.panda-stage`。
+- **P0-3 Win32 Job Object 进程树回收（`src/runner/win_job.rs` / `src/runner/exe_msi.rs`）**：为同完整性级别直接子进程挂载带 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` 的 RAII `WinJobObject`，点击停止/跳过时干净回收整棵直接子进程树；对 UAC 提权与 `msiexec` 服务端安装如实记录无法强制中断提示。
+- **GBK ZIP 文件名兼容（方案 B，`src/runner/zip_engine.rs`）**：新增共享函数 `decode_zip_entry_path`，对非 UTF-8 ZIP 条目显式调用 Win32 `MultiByteToWideChar(936, MB_ERR_INVALID_CHARS, ...)`（严格 CP936，不依赖系统 `CP_ACP`）解码，并在解码后强制执行 NUL / 绝对路径 / UNC / 盘符前缀 / `..` / ADS 冒号路径穿越拦截；预检与解压共用同一校验入口。
+- **MSI 目录属性动态探测（方案 A，`src/runner/msi_probe.rs` / `src/runner/exe_msi.rs`）**：通过 `System32\msi.dll` 绝对路径动态加载并查询 MSI `Property` 表，按 `INSTALLDIR` → `INSTALLFOLDER` → `APPLICATIONFOLDER` → `APPDIR` → `INSTALLLOCATION` 优先级自动匹配目录属性；`DllGuard` 与 `MsiHandle` RAII 保证 100% `MsiCloseHandle` / `FreeLibrary` 释放，探测失败或未命中时安全回退不传目录参数。
+- **UAC 身份差异温和提醒（`src/model.rs` / `src/ui.rs` / `src/ui/main_view.rs`）**：启动时检测当前进程用户与交互桌面路径所有者是否跨账号不一致，存在差异时仅记录温和日志与非阻断提醒，不阻塞装机流程。
+
+---
+
 ## v1.0.2（Batch 1A 稳定性、引擎识别与容错加固）
 
 **基线提交**：`f6205d6`（`chore: snapshot uncommitted v1.0.2 retry baseline before 1A fixes`）
@@ -57,12 +74,5 @@
 
 ---
 
-## 待办路线图：Batch 1B（已确认方案，延后至下一独立批次实现）
-
-以下项目已在审查中敲定技术路线，刻意与 1A 隔离以控制单次改动风险：
-
-1. **P0-5 安装目录去版本号**：全局统一使用 `clean_install_name` 作为安装子目录名，同时在 `scanner.rs` 中保留对老用户已有带版本号目录（如 `D:\Software\Telegram-v7.4.4`）的兼容识别，并补齐映射单测。
-2. **P0-3 Win32 Job Object 进程树回收**：仅承诺对**同完整性级别直接子进程树**使用 Job Object（`KILL_ON_JOB_CLOSE`）确保停止/跳过时干净回收；对 UAC 提权（经 AppInfo 拉起）与 `msiexec` 服务端安装，UI 明确提示“无法强制中断”，不做不实承诺。
-3. **GBK ZIP 文件名兼容（方案 B）**：显式使用 Win32 代码页 **CP936**（不使用受系统区域影响的 `CP_ACP`）解码非 UTF-8 ZIP 文件名；预检与解压共用同一个解码函数，且解码后必须重做 `..` / 绝对路径 / 盘符前缀路径穿越校验。
-4. **MSI 目录属性动态探测（方案 A）**：通过 `msi.dll` 查询 MSI `Property` 表（依次检查 `INSTALLDIR` / `INSTALLFOLDER` / `APPLICATIONFOLDER` / `APPDIR` / `INSTALLLOCATION`），确保每个句柄严格调用 `MsiCloseHandle`，探测失败时安全回退为不传目录参数。
-5. **UAC 身份差异提醒**：现阶段继续保留 Release 清单的 `requireAdministrator`；后续可增加检测，当当前进程用户与原登录桌面用户不一致时给出温和提示。
+## 路线图归档
+- Batch 1A（v1.0.2）与 Batch 1B（v1.0.3）全部 12 项稳定性、安全与兼容目标均已落地并通过严格 `clippy` 与全量单元测试。

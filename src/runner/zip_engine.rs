@@ -1,10 +1,10 @@
-use crate::desktop::{sanitize_filename, PANDA_MAIN_MARKER};
-use crate::model::{AppItem, InstallerKind};
+use crate::desktop::PANDA_MAIN_MARKER;
+use crate::model::{install_subdir_name, AppItem, InstallerKind};
 use chrono::Local;
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{BufWriter, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
@@ -18,8 +18,164 @@ use super::{
 const MAX_ZIP_EXTRACT_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 /// 单个条目相对声明大小允许的最大偏差（128 MiB），防范 header 伪报 0 字节
 const MAX_ENTRY_OVERRUN_BYTES: u64 = 128 * 1024 * 1024;
+/// 同盘套壳 ZIP 暂存根目录名（位于目标安装目录内部，避免爆 C 盘 %TEMP%）
+pub(super) const PANDA_STAGE_DIR_NAME: &str = ".panda-stage";
 
 static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// 创建套壳 ZIP 解压暂存目录：
+/// 优先建在目标安装目录内部的 `.panda-stage/<pid>-<seq>`（与安装目标同盘，避免爆 C 盘 `%TEMP%`）；
+/// 仅当目标目录为空或不可写时，才安全回退到 `%TEMP%\panda-installer-stage\<pid>-<seq>`。
+pub(super) fn create_stage_dir(install_dir: &str) -> Result<PathBuf, String> {
+    let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let leaf = format!("{}-{}", std::process::id(), seq);
+    let trimmed = install_dir.trim();
+    if !trimmed.is_empty() {
+        let preferred_root = PathBuf::from(trimmed).join(PANDA_STAGE_DIR_NAME);
+        let preferred = preferred_root.join(&leaf);
+        if fs::create_dir_all(&preferred).is_ok() {
+            return Ok(preferred);
+        }
+    }
+    let fallback = std::env::temp_dir()
+        .join("panda-installer-stage")
+        .join(&leaf);
+    fs::create_dir_all(&fallback).map_err(|e| {
+        format!(
+            "无法创建套壳包暂存目录 {}: {}",
+            fallback.display(),
+            explain_io_error(&e)
+        )
+    })?;
+    Ok(fallback)
+}
+
+/// 清理单个套壳暂存目录，并在父级 `.panda-stage` / `panda-installer-stage` 为空时顺手删除
+pub(super) fn cleanup_stage_dir(stage_dir: &Path) {
+    let _ = fs::remove_dir_all(stage_dir);
+    if let Some(parent) = stage_dir.parent() {
+        let is_stage_root = parent
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| {
+                n.eq_ignore_ascii_case(PANDA_STAGE_DIR_NAME)
+                    || n.eq_ignore_ascii_case("panda-installer-stage")
+            });
+        if is_stage_root {
+            // fs::remove_dir 仅在目录为空时成功，并发安全且绝不误删其它任务的暂存目录
+            let _ = fs::remove_dir(parent);
+        }
+    }
+}
+
+/// 显式使用 Windows CP936 (GBK) 解码字节串（不使用受系统区域影响的 CP_ACP）
+#[cfg(target_os = "windows")]
+fn decode_cp936(bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() || bytes.len() > i32::MAX as usize {
+        return None;
+    }
+    const CP_GBK: u32 = 936;
+    const MB_ERR_INVALID_CHARS: u32 = 0x0000_0008;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MultiByteToWideChar(
+            code_page: u32,
+            dw_flags: u32,
+            lp_multi_byte_str: *const u8,
+            cb_multi_byte: i32,
+            lp_wide_char_str: *mut u16,
+            cch_wide_char: i32,
+        ) -> i32;
+    }
+    let len = bytes.len() as i32;
+    let needed = unsafe {
+        MultiByteToWideChar(
+            CP_GBK,
+            MB_ERR_INVALID_CHARS,
+            bytes.as_ptr(),
+            len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if needed <= 0 {
+        return None;
+    }
+    let mut wide = vec![0u16; needed as usize];
+    let written = unsafe {
+        MultiByteToWideChar(
+            CP_GBK,
+            MB_ERR_INVALID_CHARS,
+            bytes.as_ptr(),
+            len,
+            wide.as_mut_ptr(),
+            needed,
+        )
+    };
+    if written <= 0 {
+        return None;
+    }
+    wide.truncate(written as usize);
+    String::from_utf16(&wide).ok()
+}
+
+#[cfg(not(target_os = "windows"))]
+fn decode_cp936(_bytes: &[u8]) -> Option<String> {
+    None
+}
+
+/// 解码并严格校验 ZIP 条目相对路径（预检与解压循环共用）：
+/// 1) UTF-8 合法时直接解析；否则若非显式 UTF-8 标志则按严格 CP936 (GBK) 解码；
+/// 2) 严格拦截 NUL、绝对路径、UNC 前缀、Windows 盘符前缀（如 `C:`）及 `..` 穿越段，并统一规范 `/` 与 `\`。
+pub(super) fn decode_zip_entry_path(name_raw: &[u8], is_utf8: bool) -> Option<PathBuf> {
+    if name_raw.is_empty() || name_raw.contains(&0) {
+        return None;
+    }
+    let decoded = if let Ok(s) = std::str::from_utf8(name_raw) {
+        s.to_string()
+    } else if !is_utf8 {
+        decode_cp936(name_raw)?
+    } else {
+        return None;
+    };
+
+    if decoded.is_empty() || decoded.contains('\0') {
+        return None;
+    }
+    // 拦截绝对路径、UNC 路径（\\server\share 或 //server/share）
+    if decoded.starts_with('/') || decoded.starts_with('\\') {
+        return None;
+    }
+    // 拦截 Windows 盘符前缀（如 C:\foo 或 C:foo）
+    let mut chars = decoded.chars();
+    if let (Some(first), Some(':')) = (chars.next(), chars.next()) {
+        if first.is_ascii_alphabetic() {
+            return None;
+        }
+    }
+
+    let mut clean = PathBuf::new();
+    for seg in decoded.split(['/', '\\']) {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." || seg.contains(':') || seg.contains('\0') {
+            return None;
+        }
+        clean.push(seg);
+    }
+
+    if clean.as_os_str().is_empty() || clean.is_absolute() {
+        return None;
+    }
+    if clean
+        .components()
+        .any(|c| !matches!(c, Component::Normal(_)))
+    {
+        return None;
+    }
+    Some(clean)
+}
 
 /// 商用级防覆盖准备：若目标目录已存在且非空，先原子重命名为 `.bak_时间戳` 备份目录；
 /// 若目录正被进程占用无法重命名，则直接拒绝覆盖以保护用户原有数据。
@@ -91,7 +247,7 @@ pub(super) fn archive_looks_like_wrapped_installer<R: Read + std::io::Seek>(
         if entry.is_dir() || entry.is_symlink() {
             continue;
         }
-        let Some(rel) = entry.enclosed_name() else {
+        let Some(rel) = decode_zip_entry_path(entry.name_raw(), false) else {
             continue;
         };
         if rel
@@ -135,7 +291,7 @@ pub(super) fn install_zip(
     log_path: &Path,
     shared: &Arc<Mutex<SharedState>>,
 ) -> InstallOutcome {
-    let safe_folder = sanitize_filename(&item.name);
+    let safe_folder = install_subdir_name(&item.name);
     let final_target_dir = PathBuf::from(portable_dir).join(&safe_folder);
 
     // 对同一目标目录加互斥锁，防止并发 ZIP 池中同名/冲突包相互覆盖或误回滚
@@ -177,17 +333,10 @@ pub(super) fn install_zip(
 
     let pre_detected_wrapped = archive_looks_like_wrapped_installer(&mut archive);
     let (extract_dir, backup_dir, pre_stage_dir) = if pre_detected_wrapped {
-        let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let stage = std::env::temp_dir()
-            .join("panda-installer-stage")
-            .join(format!("{}-pre-{}", std::process::id(), seq));
-        if let Err(e) = fs::create_dir_all(&stage) {
-            return InstallOutcome::failed_msg(format!(
-                "无法创建套壳包临时目录 {}: {}",
-                stage.display(),
-                explain_io_error(&e)
-            ));
-        }
+        let stage = match create_stage_dir(portable_dir) {
+            Ok(p) => p,
+            Err(msg) => return InstallOutcome::failed_msg(msg),
+        };
         (stage.clone(), None, Some(stage))
     } else {
         let backup = match prepare_safe_zip_target(&final_target_dir) {
@@ -211,7 +360,7 @@ pub(super) fn install_zip(
 
     let cleanup_on_abort = |dir: &Path| {
         if pre_stage_dir.is_some() {
-            let _ = fs::remove_dir_all(dir);
+            cleanup_stage_dir(dir);
         } else {
             rollback_zip_target(dir, backup_dir.as_deref());
         }
@@ -264,7 +413,7 @@ pub(super) fn install_zip(
             continue;
         }
 
-        let Some(rel_path) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
+        let Some(rel_path) = decode_zip_entry_path(entry.name_raw(), false) else {
             continue;
         };
         let out_path = extract_dir.join(rel_path);
@@ -353,8 +502,8 @@ pub(super) fn install_zip(
                 detected_kind: inst_kind,
             };
         }
-        // 极少数情况预判为套壳但实际内部不是安装程序：安全清理临时目录
-        let _ = fs::remove_dir_all(&stage_dir);
+        // 极少数情况预判为套壳但实际内部不是安装程序：安全清理暂存目录
+        cleanup_stage_dir(&stage_dir);
         return InstallOutcome::failed_msg("ZIP 归档结构异常，无法识别可执行安装入口");
     }
 
@@ -367,7 +516,7 @@ pub(super) fn install_zip(
         if let Some((inst_path, inst_kind)) =
             detect_wrapped_installer(&exe_candidates, &msi_candidates)
         {
-            let (staged_path, stage_dir) = stage_wrapped_installer(&inst_path);
+            let (staged_path, stage_dir) = stage_wrapped_installer(&inst_path, portable_dir);
             if stage_dir.is_some() {
                 cleanup_on_abort(&extract_dir);
                 return InstallOutcome::DeferredInstaller {
@@ -491,15 +640,11 @@ pub(super) fn resolve_safe_marker_exe(target_dir: &Path, raw_rel: &str) -> Optio
     }
 }
 
-/// 将从 ZIP 识别出的套壳安装程序转移到独立临时目录运行，避免覆盖自身目录或在安装目录残留 Setup.exe
-fn stage_wrapped_installer(extracted_path: &Path) -> (PathBuf, Option<PathBuf>) {
-    let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let stage_dir = std::env::temp_dir()
-        .join("panda-installer-stage")
-        .join(format!("{}-{}", std::process::id(), seq));
-    if fs::create_dir_all(&stage_dir).is_err() {
+/// 将从 ZIP 识别出的套壳安装程序转移到同盘暂存目录运行，避免覆盖自身目录、残留 Setup.exe 或爆 C 盘
+fn stage_wrapped_installer(extracted_path: &Path, portable_dir: &str) -> (PathBuf, Option<PathBuf>) {
+    let Ok(stage_dir) = create_stage_dir(portable_dir) else {
         return (extracted_path.to_path_buf(), None);
-    }
+    };
     let fname = extracted_path
         .file_name()
         .unwrap_or_else(|| std::ffi::OsStr::new("setup.exe"));
@@ -511,7 +656,7 @@ fn stage_wrapped_installer(extracted_path: &Path) -> (PathBuf, Option<PathBuf>) 
         let _ = fs::remove_file(extracted_path);
         return (staged_file, Some(stage_dir));
     }
-    let _ = fs::remove_dir_all(&stage_dir);
+    cleanup_stage_dir(&stage_dir);
     (extracted_path.to_path_buf(), None)
 }
 

@@ -477,6 +477,9 @@ pub mod win_pos {
     #[link(name = "kernel32")]
     extern "system" {
         fn GetCurrentProcessId() -> u32;
+        fn WTSGetActiveConsoleSessionId() -> u32;
+        fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut c_void;
+        fn FreeLibrary(h_lib_module: *mut c_void) -> i32;
         fn GetDriveTypeW(lp_root_path_name: *const u16) -> u32;
         fn GetDiskFreeSpaceExW(
             lp_directory_name: *const u16,
@@ -511,6 +514,11 @@ pub mod win_pos {
             pv_attribute: *const c_void,
             cb_attribute: u32,
         ) -> i32;
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn GetUserNameW(lp_buffer: *mut u16, pcb_buffer: *mut u32) -> i32;
     }
 
     /// 获取真实 Windows 构建号（通过 ntdll!RtlGetVersion，不受兼容层版本伪装影响）
@@ -791,6 +799,101 @@ pub mod win_pos {
             ) != 0
         }
     }
+
+    /// 获取当前进程运行的 Windows 用户名（优先 GetUserNameW，失败回退 USERNAME 环境变量）
+    pub fn current_process_username() -> Option<String> {
+        let mut buf = [0u16; 256];
+        let mut len = buf.len() as u32;
+        let ok = unsafe { GetUserNameW(buf.as_mut_ptr(), &mut len) != 0 };
+        if ok && len > 1 {
+            let slice_len = (len as usize).saturating_sub(1).min(buf.len());
+            if let Some(slice) = buf.get(..slice_len) {
+                let s = String::from_utf16_lossy(slice);
+                if !s.trim().is_empty() {
+                    return Some(s);
+                }
+            }
+        }
+        std::env::var("USERNAME")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+    }
+
+    /// 通过动态加载 wtsapi32.dll 查询当前活动交互桌面会话的登录用户名（不阻塞、无额外静态链接依赖）
+    pub fn active_console_username() -> Option<String> {
+        const WTS_USER_NAME: u32 = 5;
+        type WtsQuerySessionInformationWFn =
+            unsafe extern "system" fn(*mut c_void, u32, u32, *mut *mut u16, *mut u32) -> i32;
+        type WtsFreeMemoryFn = unsafe extern "system" fn(*mut c_void);
+
+        struct WtsDllGuard(*mut c_void);
+        impl Drop for WtsDllGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    unsafe {
+                        let _ = FreeLibrary(self.0);
+                    }
+                    self.0 = std::ptr::null_mut();
+                }
+            }
+        }
+
+        let session_id = unsafe { WTSGetActiveConsoleSessionId() };
+        if session_id == u32::MAX {
+            return None;
+        }
+        let dll_path = super::win_system_exe(r"System32\wtsapi32.dll");
+        let wide: Vec<u16> = dll_path
+            .as_os_str()
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let hmod = unsafe { LoadLibraryW(wide.as_ptr()) };
+        if hmod.is_null() {
+            return None;
+        }
+        let _dll = WtsDllGuard(hmod);
+
+        let p_query = unsafe { GetProcAddress(hmod, c"WTSQuerySessionInformationW".as_ptr()) };
+        let p_free = unsafe { GetProcAddress(hmod, c"WTSFreeMemory".as_ptr()) };
+        if p_query.is_null() || p_free.is_null() {
+            return None;
+        }
+        let query_fn: WtsQuerySessionInformationWFn = unsafe { std::mem::transmute(p_query) };
+        let free_fn: WtsFreeMemoryFn = unsafe { std::mem::transmute(p_free) };
+
+        let mut buf_ptr: *mut u16 = std::ptr::null_mut();
+        let mut bytes_returned: u32 = 0;
+        let ok = unsafe {
+            query_fn(
+                std::ptr::null_mut(),
+                session_id,
+                WTS_USER_NAME,
+                &mut buf_ptr,
+                &mut bytes_returned,
+            ) != 0
+        };
+        if !ok || buf_ptr.is_null() {
+            return None;
+        }
+        let result = unsafe {
+            let max_u16 = (bytes_returned as usize / 2).min(512);
+            let mut len = 0usize;
+            while len < max_u16 && *buf_ptr.add(len) != 0 {
+                len += 1;
+            }
+            let slice = std::slice::from_raw_parts(buf_ptr, len);
+            let name = String::from_utf16_lossy(slice);
+            free_fn(buf_ptr as *mut c_void);
+            name
+        };
+        if result.trim().is_empty() {
+            None
+        } else {
+            Some(result)
+        }
+    }
 }
 
 /// 规范化 PE VersionInfo 或文本中的版本号字符串（剔除 0.0.0.0 / 逗号 / 尾部多余 .0）
@@ -933,6 +1036,96 @@ pub fn append_version_to_stem(stem: &str, version: Option<&str>) -> String {
     format!("{}-v{}", stem, ver)
 }
 
+/// 去掉版本号段得到干净安装目录名（例如 `Telegram-v7.4.4` -> `Telegram`、`Antigravity-x64-v2.35.2` -> `Antigravity-x64`）
+pub fn clean_install_name(name: &str) -> String {
+    let kept: Vec<&str> = name
+        .split('-')
+        .filter(|tok| {
+            let t = tok.trim_start_matches(['v', 'V']);
+            let is_ver = t.contains('.')
+                && t.chars().all(|c| c.is_ascii_digit() || c == '.')
+                && t.chars().next().is_some_and(|c| c.is_ascii_digit());
+            !is_ver
+        })
+        .collect();
+    let joined = kept.join("-");
+    if joined.trim().is_empty() {
+        name.to_string()
+    } else {
+        joined
+    }
+}
+
+/// 统一计算软件安装子目录名：先去版本号再过滤非法路径字符，供 ZIP / EXE / MSI 与装后核验全局共用
+pub fn install_subdir_name(name: &str) -> String {
+    crate::desktop::sanitize_filename(&clean_install_name(name))
+}
+
+/// 从 `C:\Users\<Account>\...` 路径中提取用户目录所属账户名（忽略 Public / Default）
+fn extract_users_folder_account(path: &std::path::Path) -> Option<String> {
+    let mut saw_users = false;
+    for comp in path.components() {
+        if let std::path::Component::Normal(seg) = comp {
+            let s = seg.to_string_lossy();
+            if saw_users {
+                let low = s.to_ascii_lowercase();
+                if matches!(low.as_str(), "public" | "default" | "default user" | "all users") {
+                    return None;
+                }
+                return Some(s.into_owned());
+            }
+            if s.eq_ignore_ascii_case("users") {
+                saw_users = true;
+            }
+        }
+    }
+    None
+}
+
+/// 评估当前进程运行用户与桌面会话/桌面目录所属用户是否存在明显身份差异（纯逻辑，便于单元测试）
+pub fn evaluate_uac_identity_mismatch(
+    proc_user: &str,
+    console_user: Option<&str>,
+    desktop_path: Option<&std::path::Path>,
+) -> Option<String> {
+    let cur = proc_user.trim();
+    if cur.is_empty() {
+        return None;
+    }
+    if let Some(sess) = console_user.map(str::trim).filter(|s| !s.is_empty()) {
+        if !cur.eq_ignore_ascii_case(sess) {
+            return Some(format!(
+                "温和提示：当前进程以用户 [{}] 运行，与当前登录桌面用户 [{}] 不一致（常见于 UAC 切换管理员账号启动）。不影响正常安装，但桌面快捷方式与部分用户配置可能写入管理员目录。",
+                cur, sess
+            ));
+        }
+    }
+    if let Some(desk_user) = desktop_path.and_then(extract_users_folder_account) {
+        if !cur.eq_ignore_ascii_case(&desk_user) {
+            return Some(format!(
+                "温和提示：当前进程用户 [{}] 与桌面路径所属用户 [{}] 不一致（常见于 UAC 提权或环境变量重定向）。不影响正常安装，请留意快捷方式生成位置。",
+                cur, desk_user
+            ));
+        }
+    }
+    None
+}
+
+/// 启动时检测当前进程用户与交互桌面用户/桌面路径所有者是否存在差异（非阻断，仅温和提醒）
+pub fn detect_uac_identity_mismatch() -> Option<String> {
+    #[cfg(target_os = "windows")]
+    {
+        let proc_user = win_pos::current_process_username()?;
+        let console_user = win_pos::active_console_username();
+        let desktop_path = win_pos::known_user_desktop();
+        evaluate_uac_identity_mismatch(&proc_user, console_user.as_deref(), desktop_path.as_deref())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -998,5 +1191,36 @@ mod tests {
         );
         assert!(WindowState::load(&p).is_none());
         let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn test_clean_install_name_and_install_subdir_name() {
+        assert_eq!(clean_install_name("Telegram-v7.4.4"), "Telegram");
+        assert_eq!(
+            clean_install_name("Antigravity-x64-v2.35.2"),
+            "Antigravity-x64"
+        );
+        assert_eq!(
+            clean_install_name("BT-Xterm-Setup-0.2.3-x64"),
+            "BT-Xterm-Setup-x64"
+        );
+        assert_eq!(clean_install_name("v1.0.0"), "v1.0.0");
+        assert_eq!(install_subdir_name("Telegram-v7.4.4"), "Telegram");
+        assert_eq!(install_subdir_name("My:Tool*Name-v2.1.0"), "My_Tool_Name");
+    }
+
+    #[test]
+    fn test_uac_identity_mismatch_evaluation() {
+        let alice_desk = PathBuf::from(r"C:\Users\Alice\Desktop");
+        let public_desk = PathBuf::from(r"C:\Users\Public\Desktop");
+        assert!(evaluate_uac_identity_mismatch("Alice", Some("Alice"), Some(&alice_desk)).is_none());
+        assert!(evaluate_uac_identity_mismatch("alice", Some("ALICE"), Some(&alice_desk)).is_none());
+        let msg_sess =
+            evaluate_uac_identity_mismatch("AdminUser", Some("Alice"), Some(&alice_desk));
+        assert!(msg_sess.is_some());
+        assert!(msg_sess.as_deref().is_some_and(|s| s.contains("AdminUser") && s.contains("Alice")));
+        let msg_desk = evaluate_uac_identity_mismatch("AdminUser", None, Some(&alice_desk));
+        assert!(msg_desk.is_some());
+        assert!(evaluate_uac_identity_mismatch("AdminUser", None, Some(&public_desk)).is_none());
     }
 }

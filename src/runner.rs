@@ -1,12 +1,16 @@
 mod exe_msi;
+mod msi_probe;
 mod report;
 mod shortcut;
+mod win_job;
 mod zip_engine;
 
 use crate::desktop::sanitize_filename;
-use crate::model::{AppItem, InstallStatus, InstallerKind};
+use crate::model::{
+    clean_install_name, install_subdir_name, AppItem, InstallStatus, InstallerKind,
+};
 use chrono::Local;
-use exe_msi::{clean_install_name, install_exe_with_retry, install_msi};
+use exe_msi::{install_exe_with_retry, install_msi};
 use report::{explain_exit_code, explain_io_error, write_troubleshooting_report};
 use shortcut::{create_desktop_shortcuts_batch, sanitize_ps_single_quoted};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -18,7 +22,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
-use zip_engine::install_zip;
+use zip_engine::{cleanup_stage_dir, install_zip};
 
 #[allow(unused_imports)]
 pub(crate) use zip_engine::{prepare_safe_zip_target, rollback_zip_target};
@@ -108,11 +112,12 @@ fn is_target_skipped(rel_path: &str, skip_targets: &Arc<Mutex<HashSet<String>>>)
         .unwrap_or(false)
 }
 
-/// 启动双通道混合并发安装引擎：
-/// - 通道 A（ZIP 绿色包池）：按 `zip_concurrency`（1~4 线程）并行解压到各自独立目录，互不干扰
-/// - 通道 B（EXE / MSI 串行通道）：严格单线程顺序执行（杜绝 Windows msiexec 1618 全局锁冲突），
-///   但与 ZIP 解压通道完全并行推进
-/// - 快捷方式批量化：全部 ZIP 解压结束后，按每批 20 个分批调用 PowerShell 创建桌面 .lnk
+/// 启动两阶段安装调度引擎：
+/// - 阶段 1（ZIP 绿色包并发解压池）：按 `zip_concurrency`（1~4 线程）并行解压全部 ZIP 包并等待完全落盘，
+///   避免与 EXE/MSI 安装并发争夺低配虚拟机磁盘 I/O 及 Defender 扫描锁导致 NSIS 退出码 2
+/// - 阶段 2（EXE / MSI 串行安装通道）：严格单线程顺序执行全部 EXE/MSI 与 ZIP 套壳安装包
+///   （杜绝 Windows msiexec 1618 全局锁冲突）
+/// - 收尾阶段：分批（每批 20 个）创建全部 ZIP 桌面快捷方式并生成排查报告
 pub fn start_install_queue(
     items: Vec<AppItem>,
     install_dir: String,
@@ -171,7 +176,7 @@ pub fn start_install_queue(
             &log_path,
             &shared,
             format!(
-                "开始双通道批量安装：共 {} 项（ZIP {} 项 @ {} 并发 | EXE/MSI {} 项 @ 串行），目标目录: {}{}",
+                "开始两阶段批量安装：共 {} 项（阶段 1：ZIP {} 项 @ {} 并发解压 -> 阶段 2：EXE/MSI {} 项 @ 串行安装），目标目录: {}{}",
                 total_tasks,
                 zip_items.len(),
                 actual_zip_workers,
@@ -215,10 +220,19 @@ pub fn start_install_queue(
             return;
         }
 
-        let mut handles = Vec::new();
-
-        // 通道 A：启动 ZIP 多线程并发解压池（按目标目录哈希加独立互斥锁，防止同名目录并发覆盖竞态）
+        // 阶段 1：先完成全部 ZIP 多线程并发解压（按目标目录哈希加独立互斥锁，防止同名目录并发覆盖竞态）
         if !zip_items.is_empty() {
+            log_shared(
+                &tx,
+                &log_path,
+                &shared,
+                format!(
+                    "阶段 1：开始并发解压 {} 个 ZIP 包（{} 线程）...",
+                    zip_items.len(),
+                    actual_zip_workers
+                ),
+            );
+            let mut zip_handles = Vec::new();
             let zip_queue = Arc::new(Mutex::new(zip_items));
             let dir_locks: DirLockTable = Arc::new(Mutex::new(HashMap::new()));
             for worker_idx in 0..actual_zip_workers {
@@ -280,7 +294,7 @@ pub fn start_install_queue(
                                     &lp_w,
                                     &sh_w,
                                     format!(
-                                        "[{}] 识别为 ZIP 套壳安装包（{} -> {}），将在安装通道自动执行安装",
+                                        "[{}] 识别为 ZIP 套壳安装包（{} -> {}），将在阶段 2 安装通道自动执行安装",
                                         item.name,
                                         installer_path
                                             .file_name()
@@ -302,104 +316,105 @@ pub fn start_install_queue(
                         }
                     }
                 });
-                handles.push(h);
+                zip_handles.push(h);
+            }
+            for h in zip_handles {
+                let _ = h.join();
+            }
+            log_shared(
+                &tx,
+                &log_path,
+                &shared,
+                "阶段 1 完成：全部 ZIP 解压已结束".to_string(),
+            );
+        }
+
+        // 阶段 2：全部 ZIP 解压结束后，再启动 EXE / MSI 严格串行安装通道（避免与解压 I/O 及 Defender 抢锁）
+        if !installer_items.is_empty() {
+            log_shared(
+                &tx,
+                &log_path,
+                &shared,
+                format!(
+                    "阶段 2：开始串行执行 {} 个 EXE/MSI 安装程序...",
+                    installer_items.len()
+                ),
+            );
+            for item in installer_items {
+                if stop_flag.load(Ordering::SeqCst) {
+                    record_outcome(&tx, &log_path, &shared, item, InstallOutcome::Stopped);
+                    continue;
+                }
+                if is_target_skipped(&item.rel_path, &skip_targets_flag) {
+                    record_outcome(&tx, &log_path, &shared, item, InstallOutcome::Skipped);
+                    continue;
+                }
+
+                let my_skip_gen = skip_flag.load(Ordering::SeqCst);
+                let _ = tx.send(WorkerEvent::ItemStatus {
+                    rel_path: item.rel_path.clone(),
+                    status: InstallStatus::Installing,
+                });
+                log_shared(
+                    &tx,
+                    &log_path,
+                    &shared,
+                    format!("正在安装 [{}] ({})...", item.name, item.kind.label()),
+                );
+
+                #[cfg(target_os = "windows")]
+                let pre_space_err = if apply_install_dir {
+                    check_disk_space_for_item(&item, &target_root)
+                } else {
+                    None
+                };
+                #[cfg(not(target_os = "windows"))]
+                let pre_space_err: Option<String> = None;
+
+                let outcome = if let Some(space_err) = pre_space_err {
+                    InstallOutcome::failed_msg(space_err)
+                } else if item.kind == InstallerKind::Msi {
+                    attach_post_install_warning(
+                        install_msi(
+                            &item,
+                            &install_dir,
+                            apply_install_dir,
+                            my_skip_gen,
+                            &skip_flag,
+                            &skip_targets_flag,
+                            &stop_flag,
+                            &tx,
+                            &log_path,
+                            &shared,
+                        ),
+                        &item,
+                        &install_dir,
+                        apply_install_dir,
+                    )
+                } else {
+                    attach_post_install_warning(
+                        install_exe_with_retry(
+                            &item,
+                            &install_dir,
+                            apply_install_dir,
+                            my_skip_gen,
+                            &skip_flag,
+                            &skip_targets_flag,
+                            &stop_flag,
+                            &tx,
+                            &log_path,
+                            &shared,
+                        ),
+                        &item,
+                        &install_dir,
+                        apply_install_dir,
+                    )
+                };
+                record_outcome(&tx, &log_path, &shared, item, outcome);
             }
         }
 
-        // 通道 B：EXE / MSI 严格串行线程（与 ZIP 池同时并行执行，但 EXE/MSI 彼此绝不抢锁）
-        if !installer_items.is_empty() {
-            let tx_e = tx.clone();
-            let lp_e = Arc::clone(&log_path);
-            let sh_e = Arc::clone(&shared);
-            let sk_e = Arc::clone(&skip_flag);
-            let sk_targets_e = Arc::clone(&skip_targets_flag);
-            let st_e = Arc::clone(&stop_flag);
-            let dir_e = install_dir.clone();
-            let root_e = target_root.clone();
-
-            let h = thread::spawn(move || {
-                for item in installer_items {
-                    if st_e.load(Ordering::SeqCst) {
-                        record_outcome(&tx_e, &lp_e, &sh_e, item, InstallOutcome::Stopped);
-                        continue;
-                    }
-                    if is_target_skipped(&item.rel_path, &sk_targets_e) {
-                        record_outcome(&tx_e, &lp_e, &sh_e, item, InstallOutcome::Skipped);
-                        continue;
-                    }
-
-                    let my_skip_gen = sk_e.load(Ordering::SeqCst);
-                    let _ = tx_e.send(WorkerEvent::ItemStatus {
-                        rel_path: item.rel_path.clone(),
-                        status: InstallStatus::Installing,
-                    });
-                    log_shared(
-                        &tx_e,
-                        &lp_e,
-                        &sh_e,
-                        format!("正在安装 [{}] ({})...", item.name, item.kind.label()),
-                    );
-
-                    #[cfg(target_os = "windows")]
-                    let pre_space_err = if apply_install_dir {
-                        check_disk_space_for_item(&item, &root_e)
-                    } else {
-                        None
-                    };
-                    #[cfg(not(target_os = "windows"))]
-                    let pre_space_err: Option<String> = None;
-
-                    let outcome = if let Some(space_err) = pre_space_err {
-                        InstallOutcome::failed_msg(space_err)
-                    } else if item.kind == InstallerKind::Msi {
-                        attach_post_install_warning(
-                            install_msi(
-                                &item,
-                                &dir_e,
-                                apply_install_dir,
-                                my_skip_gen,
-                                &sk_e,
-                                &sk_targets_e,
-                                &st_e,
-                                &tx_e,
-                                &lp_e,
-                                &sh_e,
-                            ),
-                            &item,
-                            &dir_e,
-                            apply_install_dir,
-                        )
-                    } else {
-                        attach_post_install_warning(
-                            install_exe_with_retry(
-                                &item,
-                                &dir_e,
-                                apply_install_dir,
-                                my_skip_gen,
-                                &sk_e,
-                                &sk_targets_e,
-                                &st_e,
-                                &tx_e,
-                                &lp_e,
-                                &sh_e,
-                            ),
-                            &item,
-                            &dir_e,
-                            apply_install_dir,
-                        )
-                    };
-                    record_outcome(&tx_e, &lp_e, &sh_e, item, outcome);
-                }
-            });
-            handles.push(h);
-        }
-
-        // 等待所有并发通道执行完毕
-        for h in handles {
-            let _ = h.join();
-        }
-
-        // 串行执行从 ZIP 内部自动识别出的套壳安装包（避免并发抢占 Windows 安装锁）
+        // 阶段 2 收尾：串行执行从 ZIP 内部自动识别出的套壳安装包（避免并发抢占 Windows 安装锁）
         let deferred_installers: Vec<PendingZipInstaller> = shared
             .lock()
             .map(|mut s| std::mem::take(&mut s.pending_zip_installers))
@@ -409,14 +424,14 @@ pub fn start_install_queue(
             let stage_dir = pending.stage_dir;
             if stop_flag.load(Ordering::SeqCst) {
                 if let Some(ref sd) = stage_dir {
-                    let _ = fs::remove_dir_all(sd);
+                    cleanup_stage_dir(sd);
                 }
                 record_outcome(&tx, &log_path, &shared, orig, InstallOutcome::Stopped);
                 continue;
             }
             if is_target_skipped(&orig.rel_path, &skip_targets_flag) {
                 if let Some(ref sd) = stage_dir {
-                    let _ = fs::remove_dir_all(sd);
+                    cleanup_stage_dir(sd);
                 }
                 record_outcome(&tx, &log_path, &shared, orig, InstallOutcome::Skipped);
                 continue;
@@ -475,9 +490,9 @@ pub fn start_install_queue(
                     apply_install_dir,
                 )
             };
-            // 安装完成后清理临时暂存目录，不留多余安装程序副本
+            // 安装完成后自动清理暂存目录（并在父级 .panda-stage 为空时一并清理）
             if let Some(ref sd) = stage_dir {
-                let _ = fs::remove_dir_all(sd);
+                cleanup_stage_dir(sd);
             }
             record_outcome(&tx, &log_path, &shared, orig, outcome);
         }
@@ -601,9 +616,9 @@ fn attach_post_install_warning(
     }
 
     let root = Path::new(install_dir.trim());
+    let clean_target = root.join(install_subdir_name(&item.name));
     let raw_target = root.join(sanitize_filename(&item.name));
-    let clean_target = root.join(sanitize_filename(&clean_install_name(&item.name)));
-    let dir_present = [&raw_target, &clean_target].iter().any(|p| {
+    let dir_present = [&clean_target, &raw_target].iter().any(|p| {
         p.is_dir()
             && fs::read_dir(p)
                 .ok()
@@ -984,6 +999,19 @@ mod tests {
             compute_exe_dir_args(&inno, r"D:\Software", true),
             (None, Some(r"/D=D:\Software\MyTool".to_string()))
         );
+
+        // 全局去版本号映射验证：Telegram-v7.4.4 -> D:\Software\Telegram
+        inno.name = "Telegram-v7.4.4".to_string();
+        assert_eq!(
+            compute_exe_dir_args(&inno, r"D:\Software", true),
+            (None, Some(r"/D=D:\Software\Telegram".to_string()))
+        );
+        inno.kind = InstallerKind::InnoSetup;
+        inno.silent_args = "/VERYSILENT".to_string();
+        assert_eq!(
+            compute_exe_dir_args(&inno, r"D:\Software", true),
+            (Some(r#"/DIR="D:\Software\Telegram""#.to_string()), None)
+        );
     }
 
     #[test]
@@ -1351,5 +1379,276 @@ mod tests {
         assert!(install_root.join("SameNameApp").join("app.exe").is_file());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_two_phase_scheduling_and_clean_zip_install_dirs() {
+        use zip::write::SimpleFileOptions;
+        let root = std::env::temp_dir().join("panda-two-phase-sched-test");
+        let _ = fs::remove_dir_all(&root);
+        let pkg_dir = root.join("packages");
+        let dst_dir = root.join("Software");
+        fs::create_dir_all(&pkg_dir).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+
+        let make_zip = |path: &Path, exe_name: &str| {
+            let f = File::create(path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            zw.start_file(exe_name, SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(b"MZ_TEST").unwrap();
+            zw.finish().unwrap();
+        };
+
+        let z1 = pkg_dir.join("Telegram-v7.4.4.zip");
+        let z2 = pkg_dir.join("Geek-v1.5.2.zip");
+        make_zip(&z1, "Telegram.exe");
+        make_zip(&z2, "geek.exe");
+
+        let make_item = |rel: &str, path: PathBuf, name: &str, kind: InstallerKind| AppItem {
+            rel_path: rel.to_string(),
+            full_path: path,
+            name: name.to_string(),
+            version: None,
+            category: "默认".to_string(),
+            kind,
+            size_bytes: 64,
+            silent_args: String::new(),
+            installed_locally: false,
+            installed_version: None,
+            installed_source: None,
+            install_relation: crate::model::InstallRelation::NotInstalled,
+            selected: true,
+            status: InstallStatus::Pending,
+        };
+
+        let items = vec![
+            make_item(
+                "Telegram-v7.4.4.zip",
+                z1,
+                "Telegram-v7.4.4",
+                InstallerKind::ZipPortable,
+            ),
+            make_item(
+                "Geek-v1.5.2.zip",
+                z2,
+                "Geek-v1.5.2",
+                InstallerKind::ZipPortable,
+            ),
+            make_item(
+                "MissingSetup-v1.0.exe",
+                pkg_dir.join("NonExistentSetup.exe"),
+                "MissingSetup-v1.0",
+                InstallerKind::Nsis,
+            ),
+        ];
+
+        let handle = start_install_queue(
+            items,
+            dst_dir.display().to_string(),
+            true,
+            false,
+            2,
+            root.join("two_phase.log"),
+        );
+
+        let mut logs = Vec::new();
+        let mut finished = None;
+        for ev in handle.rx {
+            match ev {
+                WorkerEvent::Log(l) => logs.push(l),
+                WorkerEvent::Finished {
+                    success,
+                    failed,
+                    skipped,
+                    ..
+                } => {
+                    finished = Some((success, failed, skipped));
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        assert_eq!(finished, Some((2, 1, 0)));
+        let p1_done_idx = logs
+            .iter()
+            .position(|l| l.contains("阶段 1 完成"))
+            .expect("应记录阶段 1 完成日志");
+        let p2_start_idx = logs
+            .iter()
+            .position(|l| l.contains("阶段 2：开始串行执行"))
+            .expect("应记录阶段 2 开始日志");
+        assert!(
+            p1_done_idx < p2_start_idx,
+            "阶段 1 全部 ZIP 解压必须先于阶段 2 EXE/MSI 串行通道完成"
+        );
+        // 验证 ZIP 绿色包全局去版本号目录落盘
+        assert!(dst_dir.join("Telegram").join("Telegram.exe").is_file());
+        assert!(dst_dir.join("Geek").join("geek.exe").is_file());
+        assert!(!dst_dir.join("Telegram-v7.4.4").exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_same_disk_stage_dir_and_fallback_cleanup() {
+        use super::zip_engine::{cleanup_stage_dir, create_stage_dir, PANDA_STAGE_DIR_NAME};
+
+        let root = std::env::temp_dir().join("panda-stage-dir-test");
+        let _ = fs::remove_dir_all(&root);
+        let target_root = root.join("Software");
+        fs::create_dir_all(&target_root).unwrap();
+
+        // 1. 优先在目标安装目录内部创建 .panda-stage/<pid>-<seq>
+        let stage = create_stage_dir(&target_root.display().to_string()).unwrap();
+        let expected_parent = target_root.join(PANDA_STAGE_DIR_NAME);
+        assert_eq!(stage.parent(), Some(expected_parent.as_path()));
+        assert!(stage.is_dir());
+
+        // 清理后，暂存子目录与空的 .panda-stage 均应被自动删除
+        cleanup_stage_dir(&stage);
+        assert!(!stage.exists());
+        assert!(
+            !expected_parent.exists(),
+            "空的 .panda-stage 目录应在清理后自动删除"
+        );
+
+        // 2. 目标目录为空或不可写（指向一个普通文件）时，安全回退到 %TEMP%\panda-installer-stage
+        let blocker_file = root.join("not_a_dir.txt");
+        fs::write(&blocker_file, b"lock").unwrap();
+        let fb1 = create_stage_dir("").unwrap();
+        assert!(fb1.starts_with(std::env::temp_dir().join("panda-installer-stage")));
+        cleanup_stage_dir(&fb1);
+        assert!(!fb1.exists());
+
+        let fb2 = create_stage_dir(&blocker_file.display().to_string()).unwrap();
+        assert!(fb2.starts_with(std::env::temp_dir().join("panda-installer-stage")));
+        cleanup_stage_dir(&fb2);
+        assert!(!fb2.exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_decode_zip_entry_path_utf8_cp936_and_traversal_blocking() {
+        use super::zip_engine::decode_zip_entry_path;
+
+        // 1. 合法 UTF-8 与分隔符规范化
+        assert_eq!(
+            decode_zip_entry_path("软件\\主程序.exe".as_bytes(), true),
+            Some(PathBuf::from("软件").join("主程序.exe"))
+        );
+        assert_eq!(
+            decode_zip_entry_path(b"dir/./sub//app.exe", false),
+            Some(PathBuf::from("dir").join("sub").join("app.exe"))
+        );
+
+        // 2. 严格 CP936 (GBK) 中文文件名解码（"软件/主程序.exe" 的 GBK 字节序列）
+        let gbk_bytes: &[u8] = &[
+            0xC8, 0xED, 0xBC, 0xFE, b'/', 0xD6, 0xF7, 0xB3, 0xCC, 0xD0, 0xF2, b'.', b'e', b'x',
+            b'e',
+        ];
+        #[cfg(target_os = "windows")]
+        assert_eq!(
+            decode_zip_entry_path(gbk_bytes, false),
+            Some(PathBuf::from("软件").join("主程序.exe"))
+        );
+        // 标记为 UTF-8 但字节非法 UTF-8 时应拒绝
+        assert!(decode_zip_entry_path(gbk_bytes, true).is_none());
+
+        // 3. 路径安全校验：NUL、绝对路径、UNC、盘符前缀、.. 穿越、冒号 ADS 全部拦截
+        let evil_cases: &[&[u8]] = &[
+            b"",
+            b"app\0.exe",
+            b"/etc/passwd",
+            b"\\Windows\\System32\\cmd.exe",
+            b"\\\\server\\share\\setup.exe",
+            b"//server/share/setup.exe",
+            b"C:\\Windows\\cmd.exe",
+            b"C:relative.exe",
+            b"../escape.exe",
+            b"a/../../escape.exe",
+            b"a\\..\\..\\escape.exe",
+            b"safe/file.exe:stream",
+        ];
+        for case in evil_cases {
+            assert!(
+                decode_zip_entry_path(case, false).is_none(),
+                "危险路径 {:?} 必须被拦截",
+                case
+            );
+        }
+
+        // GBK 编码中混入 .. 穿越同样必须拦截
+        let gbk_traversal: &[u8] = &[0xC8, 0xED, 0xBC, 0xFE, b'\\', b'.', b'.', b'\\', b'.', b'.', b'\\', b'x'];
+        assert!(decode_zip_entry_path(gbk_traversal, false).is_none());
+    }
+
+    #[test]
+    fn test_msi_dir_property_selection_and_probe_fallback() {
+        use super::msi_probe::{probe_msi_dir_property, select_msi_dir_property};
+
+        assert_eq!(
+            select_msi_dir_property(&[
+                "ProductName".to_string(),
+                "APPLICATIONFOLDER".to_string(),
+                "INSTALLFOLDER".to_string(),
+            ]),
+            Some("INSTALLFOLDER")
+        );
+        assert_eq!(
+            select_msi_dir_property(&[
+                "APPDIR".to_string(),
+                "installdir".to_string(),
+            ]),
+            Some("INSTALLDIR")
+        );
+        assert_eq!(
+            select_msi_dir_property(&["INSTALLLOCATION".to_string()]),
+            Some("INSTALLLOCATION")
+        );
+        assert_eq!(
+            select_msi_dir_property(&["ProductVersion".to_string(), "Manufacturer".to_string()]),
+            None
+        );
+
+        // 不存在或非合法 MSI 文件必须安全回退为 None
+        let bad_msi = std::env::temp_dir().join("panda-invalid-probe-test.msi");
+        let _ = fs::write(&bad_msi, b"NOT_AN_MSI_OLE_COMPOUND_FILE");
+        assert_eq!(probe_msi_dir_property(&bad_msi), None);
+        let _ = fs::remove_file(&bad_msi);
+        assert_eq!(
+            probe_msi_dir_property(Path::new(r"C:\NonExistent\missing_12345.msi")),
+            None
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn test_win_job_object_raii_smoke_and_terminate() {
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+
+        // 1. 纯 RAII 创建与 Drop 关闭句柄冒烟测试
+        let job_idle = win_job::WinJobObject::new_kill_on_close();
+        assert!(job_idle.is_some(), "Windows 环境应能创建 KILL_ON_JOB_CLOSE Job Object");
+        drop(job_idle);
+
+        // 2. 启动受控直接子进程并挂载 Job Object，调用 terminate_and_close 后应迅速终止
+        let mut cmd = Command::new(crate::model::win_system_exe(r"System32\cmd.exe"));
+        cmd.args(["/C", "ping -n 15 127.0.0.1 >nul"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = cmd.spawn().expect("cmd.exe 应能正常拉起");
+        let attached = win_job::attach_child_to_job(&child);
+        if let Some(job) = attached {
+            job.terminate_and_close();
+        } else {
+            let _ = child.kill();
+        }
+        let status = child.wait().expect("等待子进程退出不应报错");
+        assert!(!status.success(), "被 Job Object 终止的等待子进程不应以 0 退出");
     }
 }

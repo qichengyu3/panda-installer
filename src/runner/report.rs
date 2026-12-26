@@ -78,7 +78,7 @@ pub(super) fn write_troubleshooting_report(
     ));
     out.push_str("======================================================================\r\n");
     out.push_str(&format!(
-        "开始时间: {}\r\n结束时间: {}\r\n总耗时: {:.1} 秒\r\n并发设置: ZIP {} 线程并行 + EXE/MSI 串行通道\r\n系统版本: Windows Build {}\r\n目标目录: {}\r\n",
+        "开始时间: {}\r\n结束时间: {}\r\n总耗时: {:.1} 秒\r\n调度模式: 两阶段（阶段 1 ZIP {} 线程并发解压 -> 阶段 2 EXE/MSI 串行安装）\r\n系统版本: Windows Build {}\r\n目标目录: {}\r\n",
         started_at.format("%Y-%m-%d %H:%M:%S"),
         Local::now().format("%Y-%m-%d %H:%M:%S"),
         elapsed_secs,

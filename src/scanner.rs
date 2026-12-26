@@ -491,7 +491,7 @@ fn collect_installed_index(install_dir: &str) -> InstalledIndex {
             for e in rd.flatten() {
                 if e.path().is_dir() {
                     if let Some(n) = e.file_name().to_str() {
-                        if n.contains(".bak_") {
+                        if n.contains(".bak_") || n.eq_ignore_ascii_case(".panda-stage") {
                             continue;
                         }
                         let Some(exe_path) = find_shallow_exe(&e.path()) else {
@@ -986,27 +986,97 @@ fn detect_local_installation(
     install_dir: &str,
     index: &InstalledIndex,
 ) -> LocalDetectResult {
-    // 1. 优先精确检查目标安装目录下是否已存在同名非空文件夹
-    let target_dir = Path::new(install_dir.trim()).join(app_name);
-    if target_dir.is_dir() {
-        if let Ok(mut rd) = fs::read_dir(&target_dir) {
-            if rd.next().is_some() {
-                let ver = extract_version_from_name(app_name).or_else(|| {
-                    #[cfg(target_os = "windows")]
-                    {
-                        find_shallow_exe(&target_dir)
-                            .and_then(|p| win32_native::get_file_version(&p))
+    // 1. 优先检查目标安装目录：先匹配去版本号的规范目录名，再兼容老用户带版本号目录（如 Telegram-v7.4.4）
+    let root = Path::new(install_dir.trim());
+    if root.is_dir() {
+        let clean_name = crate::model::install_subdir_name(app_name);
+        let raw_safe_name = crate::desktop::sanitize_filename(app_name);
+
+        let mut direct_candidates: Vec<(PathBuf, bool)> = Vec::new();
+        if !clean_name.is_empty() {
+            direct_candidates.push((root.join(&clean_name), false));
+        }
+        if !raw_safe_name.is_empty() && !raw_safe_name.eq_ignore_ascii_case(&clean_name) {
+            direct_candidates.push((root.join(&raw_safe_name), true));
+        }
+        if !app_name.is_empty()
+            && !app_name.eq_ignore_ascii_case(&clean_name)
+            && !app_name.eq_ignore_ascii_case(&raw_safe_name)
+        {
+            direct_candidates.push((root.join(app_name), true));
+        }
+
+        for (cand_dir, is_legacy) in direct_candidates {
+            if cand_dir.is_dir() {
+                if let Some(exe_path) = find_shallow_exe(&cand_dir) {
+                    let dir_label = cand_dir
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(app_name);
+                    let ver = extract_version_from_name(dir_label).or_else(|| {
+                        #[cfg(target_os = "windows")]
+                        {
+                            win32_native::get_file_version(&exe_path)
+                        }
+                        #[cfg(not(target_os = "windows"))]
+                        {
+                            let _ = &exe_path;
+                            None
+                        }
+                    });
+                    let src_prefix = if is_legacy {
+                        "安装目录已存在(兼容旧版目录)"
+                    } else {
+                        "安装目录已存在"
+                    };
+                    return LocalDetectResult {
+                        installed: true,
+                        version: ver,
+                        source: Some(format!("{}: {}", src_prefix, cand_dir.display())),
+                    };
+                }
+            }
+        }
+
+        // 兼容老用户已装的其它带版本号目录（例如包名 Telegram-v7.5.0 命中已有目录 D:\Software\Telegram-v7.4.4）
+        if !clean_name.is_empty() {
+            if let Ok(rd) = fs::read_dir(root) {
+                for entry in rd.flatten() {
+                    let p = entry.path();
+                    if !p.is_dir() {
+                        continue;
                     }
-                    #[cfg(not(target_os = "windows"))]
-                    {
-                        None
+                    let Some(dir_name) = entry.file_name().to_str().map(str::to_string) else {
+                        continue;
+                    };
+                    if dir_name.contains(".bak_") || dir_name.eq_ignore_ascii_case(".panda-stage") {
+                        continue;
                     }
-                });
-                return LocalDetectResult {
-                    installed: true,
-                    version: ver,
-                    source: Some(format!("安装目录已存在: {}", target_dir.display())),
-                };
+                    if crate::model::install_subdir_name(&dir_name).eq_ignore_ascii_case(&clean_name)
+                    {
+                        if let Some(exe_path) = find_shallow_exe(&p) {
+                            let ver = extract_version_from_name(&dir_name).or_else(|| {
+                                #[cfg(target_os = "windows")]
+                                {
+                                    win32_native::get_file_version(&exe_path)
+                                }
+                                #[cfg(not(target_os = "windows"))]
+                                {
+                                    let _ = &exe_path;
+                                    None
+                                }
+                            });
+                            return LocalDetectResult {
+                                installed: true,
+                                version: ver,
+                                source: Some(format!(
+                                    "安装目录已存在(兼容旧版目录): {}",
+                                    p.display()
+                                )),
+                            };
+                        }
+                    }
+                }
             }
         }
     }
@@ -1309,5 +1379,59 @@ mod tests {
             "扩容后应能识别 v2rayN 83.7MB 安装包的底层引擎（当前结果: {:?}）",
             kind
         );
+    }
+
+    #[test]
+    fn test_legacy_versioned_dir_compatibility_and_panda_stage_ignored() {
+        let root = std::env::temp_dir().join("panda-scanner-legacy-compat-test");
+        let _ = fs::remove_dir_all(&root);
+        let install_dir = root.join("Software");
+        let legacy_dir = install_dir.join("Telegram-v7.4.4");
+        let stage_dir = install_dir.join(".panda-stage").join("1234-0");
+        fs::create_dir_all(&legacy_dir).unwrap();
+        fs::create_dir_all(&stage_dir).unwrap();
+        fs::write(legacy_dir.join("Telegram.exe"), b"MZ").unwrap();
+        fs::write(stage_dir.join("Setup.exe"), b"MZ").unwrap();
+
+        let install_dir_str = install_dir.display().to_string();
+        let idx = collect_installed_index(&install_dir_str);
+        assert!(
+            !idx.records
+                .iter()
+                .any(|r| r.display_name.eq_ignore_ascii_case(".panda-stage")),
+            ".panda-stage 暂存目录不得污染已安装软件索引"
+        );
+
+        // 新版包名 Telegram-v7.5.0 必须兼容识别老用户已有的 Telegram-v7.4.4 目录并提取出旧版本号 7.4.4
+        let det = detect_local_installation(
+            "Telegram-v7.5.0",
+            &PeMetadata::default(),
+            &install_dir_str,
+            &InstalledIndex::default(),
+        );
+        assert!(det.installed, "应兼容识别老用户带版本号目录 Telegram-v7.4.4");
+        assert_eq!(det.version.as_deref(), Some("7.4.4"));
+        assert!(det
+            .source
+            .as_deref()
+            .is_some_and(|s| s.contains("兼容旧版目录")));
+
+        // 同时验证新版去版本号目录（Telegram/）能直接命中
+        let clean_dir = install_dir.join("Telegram");
+        fs::create_dir_all(&clean_dir).unwrap();
+        fs::write(clean_dir.join("Telegram.exe"), b"MZ").unwrap();
+        let det_clean = detect_local_installation(
+            "Telegram-v7.5.0",
+            &PeMetadata::default(),
+            &install_dir_str,
+            &InstalledIndex::default(),
+        );
+        assert!(det_clean.installed);
+        assert!(det_clean
+            .source
+            .as_deref()
+            .is_some_and(|s| s.contains("安装目录已存在:") && !s.contains("兼容旧版目录")));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -1,5 +1,4 @@
-use crate::desktop::sanitize_filename;
-use crate::model::{AppItem, InstallerKind};
+use crate::model::{install_subdir_name, AppItem, InstallerKind};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -19,6 +18,13 @@ use super::{
     InstallOutcome, SharedState, WorkerEvent,
 };
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChildKind {
+    DirectExe,
+    MsiExec,
+    ElevatedRunAs,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn install_msi(
     item: &AppItem,
@@ -37,15 +43,40 @@ pub(super) fn install_msi(
 
     let extra_args = split_args(&item.silent_args);
     let upper_args = item.silent_args.to_ascii_uppercase();
+    let user_specified_dir = upper_args.contains("INSTALLDIR=")
+        || upper_args.contains("INSTALLFOLDER=")
+        || upper_args.contains("APPLICATIONFOLDER=")
+        || upper_args.contains("APPDIR=")
+        || upper_args.contains("INSTALLLOCATION=")
+        || upper_args.contains("TARGETDIR=");
+
     let mut msi_dir_raw: Option<String> = None;
-    if apply_install_dir
-        && !install_dir.trim().is_empty()
-        && !upper_args.contains("INSTALLDIR=")
-        && !upper_args.contains("TARGETDIR=")
-        && !upper_args.contains("APPLICATIONFOLDER=")
-    {
-        let target = PathBuf::from(install_dir.trim()).join(sanitize_filename(&item.name));
-        msi_dir_raw = Some(format!("INSTALLDIR=\"{}\"", target.display()));
+    if apply_install_dir && !install_dir.trim().is_empty() && !user_specified_dir {
+        let target = PathBuf::from(install_dir.trim()).join(install_subdir_name(&item.name));
+        if let Some(prop_name) = super::msi_probe::probe_msi_dir_property(&item.full_path) {
+            log_shared(
+                tx,
+                log_path,
+                shared,
+                format!(
+                    "[{}] MSI 属性探测命中 {}，将安装至 {}",
+                    item.name,
+                    prop_name,
+                    target.display()
+                ),
+            );
+            msi_dir_raw = Some(format!("{}=\"{}\"", prop_name, target.display()));
+        } else {
+            log_shared(
+                tx,
+                log_path,
+                shared,
+                format!(
+                    "[{}] 未探测到受支持的 MSI 目录属性（或读取失败），安全回退为不传目录参数",
+                    item.name
+                ),
+            );
+        }
     }
 
     for a in &extra_args {
@@ -70,7 +101,7 @@ pub(super) fn install_msi(
         log_path,
         shared,
         format!(
-            "执行命令: msiexec /i \"{}\" {}",
+            "执行命令: msiexec /i \"{}\" {}（提示：Windows Installer 服务进程可能无法强制中断）",
             item.full_path.display(),
             display_parts.join(" ")
         ),
@@ -84,12 +115,24 @@ pub(super) fn install_msi(
     cmd.stdout(Stdio::null()).stderr(Stdio::null());
 
     match cmd.spawn() {
-        Ok(child) => wait_child(child, &item.rel_path, my_skip_gen, skip_gen, skip_targets, stop_flag),
+        Ok(child) => wait_child(
+            child,
+            ChildKind::MsiExec,
+            &item.name,
+            &item.rel_path,
+            my_skip_gen,
+            skip_gen,
+            skip_targets,
+            stop_flag,
+            tx,
+            log_path,
+            shared,
+        ),
         Err(e) => InstallOutcome::failed_msg(format!("无法启动 msiexec: {}", explain_io_error(&e))),
     }
 }
 
-/// 统一计算 EXE 安装目录参数（供普通启动与 UAC 提权重试共用，防止提权重试丢失 /DIR= 或 /D=）
+/// 统一计算 EXE 安装目录参数（使用去版本号的干净子目录名，供普通启动与 UAC 提权重试共用）
 pub(super) fn compute_exe_dir_args(
     item: &AppItem,
     install_dir: &str,
@@ -99,7 +142,7 @@ pub(super) fn compute_exe_dir_args(
         return (None, None);
     }
     let upper_args = item.silent_args.to_ascii_uppercase();
-    let target = PathBuf::from(install_dir.trim()).join(sanitize_filename(&item.name));
+    let target = PathBuf::from(install_dir.trim()).join(install_subdir_name(&item.name));
     match item.kind {
         InstallerKind::InnoSetup if !upper_args.contains("/DIR=") => {
             (Some(format!("/DIR=\"{}\"", target.display())), None)
@@ -111,30 +154,9 @@ pub(super) fn compute_exe_dir_args(
     }
 }
 
-/// 去掉版本号段得到干净安装目录名（Antigravity-x64-v2.35.2 -> Antigravity-x64）
-pub(super) fn clean_install_name(name: &str) -> String {
-    let kept: Vec<&str> = name
-        .split('-')
-        .filter(|tok| {
-            let t = tok.trim_start_matches(['v', 'V']);
-            let is_ver = t.contains('.')
-                && t.chars().all(|c| c.is_ascii_digit() || c == '.')
-                && t.chars().next().is_some_and(|c| c.is_ascii_digit());
-            !is_ver
-        })
-        .collect();
-    let joined = kept.join("-");
-    if joined.trim().is_empty() {
-        name.to_string()
-    } else {
-        joined
-    }
-}
-
 /// EXE 安装带分级自动重试：
 /// 1) 退出码 5（拒绝访问）-> 非 Inno Setup 触发 UAC 提权重试；
-/// 2) 退出码 1/2（安装脚本中止）-> 等待磁盘并发写入稍缓后，先用去版本号的干净目录名重试，
-///    仍失败再交给安装器默认目录重试一次。
+/// 2) 退出码 1/2（安装脚本中止）-> 等待磁盘/杀软锁释放后，回退为安装器默认目录重试一次。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn install_exe_with_retry(
     item: &AppItem,
@@ -175,7 +197,10 @@ pub(super) fn install_exe_with_retry(
             tx,
             log_path,
             shared,
-            format!("[{}] 权限不足，正在自动以管理员身份重试...", item.name),
+            format!(
+                "[{}] 权限不足，正在自动以管理员身份重试（注意：提权或 Windows Installer 服务进程可能无法强制中断）...",
+                item.name
+            ),
         );
         let (inno_dir_raw, nsis_dir_raw) = compute_exe_dir_args(item, install_dir, apply_install_dir);
         let args = build_elevated_arg_line(
@@ -186,11 +211,15 @@ pub(super) fn install_exe_with_retry(
         return spawn_elevated_exe(
             &item.full_path,
             &args,
+            &item.name,
             &item.rel_path,
             my_skip_gen,
             skip_gen,
             skip_targets,
             stop_flag,
+            tx,
+            log_path,
+            shared,
         );
     }
 
@@ -203,44 +232,17 @@ pub(super) fn install_exe_with_retry(
         return InstallOutcome::Stopped;
     }
     thread::sleep(Duration::from_secs(3));
+    if stop_flag.load(Ordering::SeqCst) {
+        return InstallOutcome::Stopped;
+    }
 
     if apply_install_dir {
-        let clean = clean_install_name(&item.name);
-        if clean != item.name {
-            log_shared(
-                tx,
-                log_path,
-                shared,
-                format!(
-                    "[{}] 安装脚本中止，正在以干净目录名 [{}] 自动重试一次...",
-                    item.name, clean
-                ),
-            );
-            let mut alt = item.clone();
-            alt.name = clean;
-            let retry = install_exe(
-                &alt,
-                install_dir,
-                true,
-                my_skip_gen,
-                skip_gen,
-                skip_targets,
-                stop_flag,
-                tx,
-                log_path,
-                shared,
-            );
-            if !matches!(retry, InstallOutcome::Failed { .. }) {
-                return retry;
-            }
-        }
-
         log_shared(
             tx,
             log_path,
             shared,
             format!(
-                "[{}] 仍失败，最后以安装器默认目录重试一次（不再传入 /D 目录）...",
+                "[{}] 安装脚本中止，正在回退为安装器默认目录重试一次（不再传入自定义目录参数）...",
                 item.name
             ),
         );
@@ -323,22 +325,41 @@ fn install_exe(
     }
 
     match cmd.spawn() {
-        Ok(child) => wait_child(child, &item.rel_path, my_skip_gen, skip_gen, skip_targets, stop_flag),
+        Ok(child) => wait_child(
+            child,
+            ChildKind::DirectExe,
+            &item.name,
+            &item.rel_path,
+            my_skip_gen,
+            skip_gen,
+            skip_targets,
+            stop_flag,
+            tx,
+            log_path,
+            shared,
+        ),
         Err(e) if e.raw_os_error() == Some(740) => {
             log_shared(
                 tx,
                 log_path,
                 shared,
-                format!("[{}] 需要管理员权限，正在触发 UAC 提权安装...", item.name),
+                format!(
+                    "[{}] 需要管理员权限，正在触发 UAC 提权安装（注意：提权或 Windows Installer 服务进程可能无法强制中断）...",
+                    item.name
+                ),
             );
             spawn_elevated_exe(
                 &item.full_path,
                 &full_args_display,
+                &item.name,
                 &item.rel_path,
                 my_skip_gen,
                 skip_gen,
                 skip_targets,
                 stop_flag,
+                tx,
+                log_path,
+                shared,
             )
         }
         Err(e) => InstallOutcome::failed_msg(format!("无法启动安装程序: {}", explain_io_error(&e))),
@@ -364,14 +385,19 @@ pub(super) fn build_elevated_arg_line(
     parts.join(" ")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_elevated_exe(
     exe_path: &Path,
     arg_line: &str,
+    app_name: &str,
     rel_path: &str,
     my_skip_gen: u64,
     skip_gen: &Arc<AtomicU64>,
     skip_targets: &Arc<Mutex<HashSet<String>>>,
     stop_flag: &Arc<AtomicBool>,
+    tx: &Sender<WorkerEvent>,
+    log_path: &Path,
+    shared: &Arc<Mutex<SharedState>>,
 ) -> InstallOutcome {
     let safe_path = sanitize_ps_single_quoted(&exe_path.display().to_string());
     let safe_args = sanitize_ps_single_quoted(arg_line);
@@ -406,30 +432,80 @@ fn spawn_elevated_exe(
     cmd.creation_flags(CREATE_NO_WINDOW);
 
     match cmd.spawn() {
-        Ok(child) => wait_child(child, rel_path, my_skip_gen, skip_gen, skip_targets, stop_flag),
+        Ok(child) => wait_child(
+            child,
+            ChildKind::ElevatedRunAs,
+            app_name,
+            rel_path,
+            my_skip_gen,
+            skip_gen,
+            skip_targets,
+            stop_flag,
+            tx,
+            log_path,
+            shared,
+        ),
         Err(e) => InstallOutcome::failed_msg(format!("提权启动失败: {}", e)),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn wait_child(
     mut child: Child,
+    child_kind: ChildKind,
+    app_name: &str,
     rel_path: &str,
     my_skip_gen: u64,
     skip_gen: &Arc<AtomicU64>,
     skip_targets: &Arc<Mutex<HashSet<String>>>,
     stop_flag: &Arc<AtomicBool>,
+    tx: &Sender<WorkerEvent>,
+    log_path: &Path,
+    shared: &Arc<Mutex<SharedState>>,
 ) -> InstallOutcome {
+    // 尝试将同完整性级别直接子进程纳入 Win32 Job Object（KILL_ON_JOB_CLOSE）；
+    // 若受宿主环境 Job 限制无法绑定，静默降级回退至 child.kill()
+    let mut job = super::win_job::attach_child_to_job(&child);
+
     loop {
         if stop_flag.load(Ordering::SeqCst) {
+            if let Some(j) = job.take() {
+                j.terminate_and_close();
+            }
             let _ = child.kill();
             let _ = child.wait();
+            if matches!(child_kind, ChildKind::MsiExec | ChildKind::ElevatedRunAs) {
+                log_shared(
+                    tx,
+                    log_path,
+                    shared,
+                    format!(
+                        "[{}] 已停止等待（注意：提权或 Windows Installer 服务进程可能无法强制中断）",
+                        app_name
+                    ),
+                );
+            }
             return InstallOutcome::Stopped;
         }
         if skip_gen.load(Ordering::SeqCst) != my_skip_gen
             || is_target_skipped(rel_path, skip_targets)
         {
+            if let Some(j) = job.take() {
+                j.terminate_and_close();
+            }
             let _ = child.kill();
             let _ = child.wait();
+            if matches!(child_kind, ChildKind::MsiExec | ChildKind::ElevatedRunAs) {
+                log_shared(
+                    tx,
+                    log_path,
+                    shared,
+                    format!(
+                        "[{}] 已跳过等待（注意：提权或 Windows Installer 服务进程可能无法强制中断）",
+                        app_name
+                    ),
+                );
+            }
             return InstallOutcome::Skipped;
         }
 

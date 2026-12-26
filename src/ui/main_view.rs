@@ -290,6 +290,28 @@ impl InstallerApp {
         });
 
         ui.add_space(8.0);
+        if let Some(notice) = self.uac_identity_notice.clone() {
+            let mut dismiss = false;
+            egui::Frame::NONE
+                .fill(UI_BLUE_SOFT)
+                .corner_radius(CornerRadius::same(8))
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(191, 219, 254)))
+                .inner_margin(Margin::symmetric(12, 6))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&notice).size(11.5).color(UI_BLUE_TEXT));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if subtle_text_btn(ui, "知道了").clicked() {
+                                dismiss = true;
+                            }
+                        });
+                    });
+                });
+            if dismiss {
+                self.uac_identity_notice = None;
+            }
+            ui.add_space(6.0);
+        }
         let line_rect = ui.available_rect_before_wrap();
         ui.painter().line_segment(
             [
@@ -517,7 +539,7 @@ impl InstallerApp {
                                             InstallStatus::Installing => {
                                                 if let Some(ref handle) = self.worker {
                                                     if inline_coral_pill_btn(ui, "跳过")
-                                                        .on_hover_text("仅跳过此项，不影响其它并发解压任务")
+                                                        .on_hover_text("仅跳过此项（注意：提权或 Windows Installer 服务进程可能无法强制中断）")
                                                         .clicked()
                                                     {
                                                         if let Ok(mut set) =
@@ -731,12 +753,15 @@ impl InstallerApp {
                 }
             } else if let Some(handle) = &self.worker {
                 if subtle_border_btn(ui, "跳过安装器")
-                    .on_hover_text("仅跳过当前阻塞的 EXE/MSI 安装程序，不影响并行解压中的 ZIP；如需跳过单个 ZIP 请点该行右侧「跳过」")
+                    .on_hover_text("跳过当前 EXE/MSI 安装程序（直接子进程树将自动回收；注意：提权或 Windows Installer 服务进程可能无法强制中断）")
                     .clicked()
                 {
                     handle.skip_gen.fetch_add(1, Ordering::SeqCst);
                 }
-                if danger_btn(ui, "停止").clicked() {
+                if danger_btn(ui, "停止")
+                    .on_hover_text("停止队列并回收当前直接子进程树（注意：提权或 Windows Installer 服务进程可能无法强制中断）")
+                    .clicked()
+                {
                     handle.stop_all.store(true, Ordering::SeqCst);
                 }
             }

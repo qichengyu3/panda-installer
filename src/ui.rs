@@ -170,6 +170,7 @@ pub struct InstallerApp {
     cached_disk_free: Option<u64>,
     last_disk_check: Option<Instant>,
     show_logs: bool,
+    uac_identity_notice: Option<String>,
 }
 
 impl InstallerApp {
@@ -189,6 +190,7 @@ impl InstallerApp {
         let saved = load_saved_config(&cfg_path);
         let (valid_install_dir, install_dir_adjusted) =
             ensure_valid_install_dir(&saved.install_dir);
+        let uac_identity_notice = crate::model::detect_uac_identity_mismatch();
         let panda_avatar = load_panda_avatar_texture(&cc.egui_ctx);
 
         let mut app = Self {
@@ -241,6 +243,7 @@ impl InstallerApp {
             cached_disk_free: None,
             last_disk_check: None,
             show_logs: false,
+            uac_identity_notice: uac_identity_notice.clone(),
             window_title,
             window_state_path,
             cached_hwnd: None,
@@ -260,6 +263,9 @@ impl InstallerApp {
                 "提示：原安装盘符在本机不存在，已自动切换默认安装目录为 {}",
                 cur
             ));
+        }
+        if let Some(notice) = uac_identity_notice {
+            app.push_log(notice);
         }
         app.trigger_packages_scan(false);
         app
@@ -537,7 +543,7 @@ impl InstallerApp {
         self.total_to_install = selected_items.len();
         self.completed_count = 0;
         self.toast_msg = Some(format!(
-            "双通道加速安装中（ZIP {} 并发 + EXE 串行）...",
+            "两阶段安装中（先 ZIP {} 并发解压，再 EXE/MSI 串行安装）...",
             self.zip_concurrency
         ));
         self.show_logs = true;
