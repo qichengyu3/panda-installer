@@ -22,39 +22,24 @@ use std::time::{Duration, Instant};
 
 const MAX_LOGS: usize = 500;
 
-/// 编译期生成合法的预乘 Alpha 颜色（避免非 const 限制，同时保证 R/G/B <= A 不产生发白溢光）
-const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Color32 {
-    let rp = ((r as u16 * a as u16 + 127) / 255) as u8;
-    let gp = ((g as u16 * a as u16 + 127) / 255) as u8;
-    let bp = ((b as u16 * a as u16 + 127) / 255) as u8;
-    Color32::from_rgba_premultiplied(rp, gp, bp, a)
-}
-
-// 极简通透磨砂玻璃 + 浅蓝/浅红双色设计系统
-const UI_WHITE: Color32 = Color32::from_rgb(255, 255, 255); // 纯白底色（非玻璃回退用）
-const UI_SURFACE_SUBTLE: Color32 = rgba(245, 248, 255, 165); // 柔和半透明悬停底
-const UI_SELECTED_BG: Color32 = rgba(228, 241, 255, 195); // 勾选行柔和浅蓝玻璃底
-const UI_BORDER: Color32 = rgba(210, 218, 232, 195); // 极细玻璃描边
-const UI_GLASS_RIM: Color32 = rgba(255, 255, 255, 205); // 磨砂玻璃高光亮边
-const UI_GLASS_CANVAS: Color32 = rgba(248, 251, 255, 42); // 全窗超透冰白薄纱
-const UI_GLASS_TOPBAR: Color32 = rgba(255, 255, 255, 88); // 顶部磨砂玻璃条
-const UI_GLASS_DOCK: Color32 = rgba(255, 255, 255, 136); // 底部悬浮磨砂操作条
-const UI_GLASS_CARD: Color32 = rgba(255, 255, 255, 122); // 列表行悬浮磨砂玻璃卡
-const UI_GLASS_INPUT: Color32 = rgba(255, 255, 255, 168); // 透亮磨砂输入框
-const UI_GLASS_MODAL: Color32 = rgba(252, 254, 255, 228); // 弹窗高透清晰磨砂面
-const UI_TRACK: Color32 = rgba(210, 218, 235, 165); // 进度条半透明底轨
-const UI_INK: Color32 = Color32::from_rgb(20, 24, 34); // #141822 锐利深墨主文字（透底依然清晰）
-const UI_SLATE: Color32 = Color32::from_rgb(56, 63, 78); // #383F4E 次级深灰文字
-const UI_MUTED: Color32 = Color32::from_rgb(104, 113, 132); // #687184 说明文字（玻璃背景清晰可读）
+// 极简纯白双色设计系统（主色调统一为：浅蓝色 + 浅红色）
+const UI_WHITE: Color32 = Color32::from_rgb(255, 255, 255); // 纯白主画布 #FFFFFF
+const UI_SURFACE_SUBTLE: Color32 = Color32::from_rgb(247, 248, 252); // 极轻悬停灰 #F7F8FC
+const UI_SELECTED_BG: Color32 = Color32::from_rgb(241, 247, 255); // 勾选行柔和浅蓝底 #F1F7FF
+const UI_BORDER: Color32 = Color32::from_rgb(228, 231, 240); // 极细描边 #E4E7F0
+const UI_TRACK: Color32 = Color32::from_rgb(232, 235, 244); // 进度条底轨 #E8EBF4
+const UI_INK: Color32 = Color32::from_rgb(29, 32, 42); // #1D202A 主标题与深墨字
+const UI_SLATE: Color32 = Color32::from_rgb(78, 84, 98); // #4E5462 次级正文
+const UI_MUTED: Color32 = Color32::from_rgb(160, 166, 180); // #A0A6B4 说明/占位文字
 const UI_BLUE: Color32 = Color32::from_rgb(96, 165, 250); // #60A5FA 清爽浅蓝色主色
 const UI_BLUE_HOVER: Color32 = Color32::from_rgb(59, 130, 246); // #3B82F6 浅蓝悬停加深
-const UI_BLUE_SOFT: Color32 = rgba(230, 242, 255, 215); // 浅蓝磨砂徽章底
-const UI_BLUE_TEXT: Color32 = Color32::from_rgb(47, 118, 235); // #2F76EB 浅蓝徽章文字
+const UI_BLUE_SOFT: Color32 = Color32::from_rgb(236, 244, 255); // #ECF4FF 浅蓝徽章底
+const UI_BLUE_TEXT: Color32 = Color32::from_rgb(59, 130, 246); // #3B82F6 浅蓝徽章文字
 const UI_CORAL: Color32 = Color32::from_rgb(248, 113, 128); // #F87180 柔和浅红色强调
 const UI_CORAL_HOVER: Color32 = Color32::from_rgb(239, 86, 104); // #EF5668 浅红悬停加深
-const UI_CORAL_SOFT: Color32 = rgba(255, 236, 239, 218); // 浅红磨砂徽章底
-const UI_CORAL_TEXT: Color32 = Color32::from_rgb(220, 68, 88); // #DC4458 浅红徽章文字
-const UI_CORAL_BORDER: Color32 = rgba(252, 198, 205, 220); // 浅红细描边
+const UI_CORAL_SOFT: Color32 = Color32::from_rgb(255, 240, 242); // #FFF0F2 浅红徽章底
+const UI_CORAL_TEXT: Color32 = Color32::from_rgb(225, 76, 94); // #E14C5E 浅红徽章文字
+const UI_CORAL_BORDER: Color32 = Color32::from_rgb(253, 207, 212); // #FDCFD4 浅红细描边
 
 fn royal_blue_shadow() -> Shadow {
     Shadow {
@@ -150,7 +135,6 @@ enum RescanModalState {
 
 pub struct InstallerApp {
     show_extract_modal: bool,
-    use_acrylic_glass: bool,
     panda_avatar: egui::TextureHandle,
 
     // 装机列表状态
@@ -224,10 +208,9 @@ impl InstallerApp {
         window_state_path: PathBuf,
         initial_zoom: f32,
         pending_restore_pos: Option<(i32, i32)>,
-        use_acrylic_glass: bool,
     ) -> Self {
         setup_chinese_fonts(&cc.egui_ctx);
-        configure_pure_white_style(&cc.egui_ctx, use_acrylic_glass);
+        configure_pure_white_style(&cc.egui_ctx);
 
         let packages_dir = resolve_default_packages_dir();
         let cfg_path = config_path_for_packages_dir(&packages_dir);
@@ -238,7 +221,6 @@ impl InstallerApp {
 
         let mut app = Self {
             show_extract_modal: false,
-            use_acrylic_glass,
             panda_avatar,
             packages_dir,
             install_dir: valid_install_dir,
@@ -901,11 +883,7 @@ impl InstallerApp {
 
 impl eframe::App for InstallerApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        if self.use_acrylic_glass {
-            [0.0, 0.0, 0.0, 0.0]
-        } else {
-            UI_WHITE.to_normalized_gamma_f32()
-        }
+        UI_WHITE.to_normalized_gamma_f32()
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -934,10 +912,7 @@ impl eframe::App for InstallerApp {
         if !self.titlebar_applied {
             #[cfg(target_os = "windows")]
             if let Some(hwnd) = self.cached_hwnd {
-                if crate::model::win_pos::apply_daylight_window_chrome(
-                    hwnd,
-                    self.use_acrylic_glass,
-                ) {
+                if crate::model::win_pos::apply_daylight_window_chrome(hwnd) {
                     self.titlebar_applied = true;
                 }
             }
@@ -1032,38 +1007,11 @@ impl eframe::App for InstallerApp {
 
         let is_busy = self.is_busy();
 
-        let topbar_fill = if self.use_acrylic_glass {
-            UI_GLASS_TOPBAR
-        } else {
-            UI_WHITE
-        };
-        let dock_fill = if self.use_acrylic_glass {
-            UI_GLASS_DOCK
-        } else {
-            UI_WHITE
-        };
-        let canvas_fill = if self.use_acrylic_glass {
-            UI_GLASS_CANVAS
-        } else {
-            UI_WHITE
-        };
-        let glass_stroke = if self.use_acrylic_glass {
-            Stroke::new(1.0_f32, UI_GLASS_RIM)
-        } else {
-            Stroke::new(1.0_f32, Color32::from_rgb(242, 242, 248))
-        };
-
-        // 1. 顶部透明磨砂玻璃头栏（左品牌 + 中间玻璃药丸搜索 + 右侧安装目录/重扫/独立提取弹窗入口）
+        // 1. 顶部纯白极简头栏（左品牌 + 中间药丸搜索 + 右侧安装目录/重扫/独立提取弹窗入口）
         egui::TopBottomPanel::top("pure_topbar")
-            .show_separator_line(false)
             .frame(
                 egui::Frame::NONE
-                    .fill(topbar_fill)
-                    .stroke(if self.use_acrylic_glass {
-                        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 165))
-                    } else {
-                        Stroke::NONE
-                    })
+                    .fill(UI_WHITE)
                     .inner_margin(Margin {
                         left: 36,
                         right: 36,
@@ -1075,14 +1023,13 @@ impl eframe::App for InstallerApp {
                 self.render_topbar(ui, is_busy);
             });
 
-        // 2. 底部悬浮磨砂玻璃操作条（始终专属于主界面装机安装）
+        // 2. 底部播放器风格悬浮操作条（始终专属于主界面装机安装）
         egui::TopBottomPanel::bottom("pure_bottom_dock")
-            .show_separator_line(false)
             .frame(
                 egui::Frame::NONE
-                    .fill(dock_fill)
+                    .fill(UI_WHITE)
                     .shadow(dock_upward_shadow())
-                    .stroke(glass_stroke)
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(242, 242, 248)))
                     .inner_margin(Margin {
                         left: 36,
                         right: 36,
@@ -1096,20 +1043,9 @@ impl eframe::App for InstallerApp {
                 if self.show_logs {
                     ui.add_space(10.0);
                     egui::Frame::NONE
-                        .fill(if self.use_acrylic_glass {
-                            UI_GLASS_INPUT
-                        } else {
-                            UI_SURFACE_SUBTLE
-                        })
+                        .fill(UI_SURFACE_SUBTLE)
                         .corner_radius(CornerRadius::same(10))
-                        .stroke(Stroke::new(
-                            1.0_f32,
-                            if self.use_acrylic_glass {
-                                UI_GLASS_RIM
-                            } else {
-                                UI_BORDER
-                            },
-                        ))
+                        .stroke(Stroke::new(1.0_f32, UI_BORDER))
                         .inner_margin(Margin::symmetric(14, 9))
                         .show(ui, |ui| {
                             egui::ScrollArea::vertical()
@@ -1130,15 +1066,15 @@ impl eframe::App for InstallerApp {
                 }
             });
 
-        // 3. 主内容区（超透磨砂玻璃背景 + 全部 / 可安装 / 已安装 + 悬浮磨砂玻璃卡片）
+        // 3. 主内容区（始终专注装机列表：全部 / 可安装 / 已安装 + 皇室蓝运行高光卡）
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::NONE
-                    .fill(canvas_fill)
+                    .fill(UI_WHITE)
                     .inner_margin(Margin {
                         left: 36,
                         right: 36,
-                        top: 10,
+                        top: 8,
                         bottom: 14,
                     }),
             )
@@ -1173,23 +1109,12 @@ impl InstallerApp {
 
             ui.add_space(28.0);
 
-            // 中左：标志性透亮磨砂药丸搜索框
+            // 中左：标志性极简圆角药丸搜索框（1px 淡灰描边 + 纯白底）
             let search_w = (ui.available_width() * 0.34).clamp(180.0, 290.0);
             egui::Frame::NONE
-                .fill(if self.use_acrylic_glass {
-                    UI_GLASS_INPUT
-                } else {
-                    UI_WHITE
-                })
+                .fill(UI_WHITE)
                 .corner_radius(CornerRadius::same(99))
-                .stroke(Stroke::new(
-                    1.0_f32,
-                    if self.use_acrylic_glass {
-                        UI_GLASS_RIM
-                    } else {
-                        UI_BORDER
-                    },
-                ))
+                .stroke(Stroke::new(1.0_f32, UI_BORDER))
                 .inner_margin(Margin::symmetric(14, 6))
                 .show(ui, |ui| {
                     ui.add(
@@ -1235,19 +1160,8 @@ impl InstallerApp {
                             .size(12.0)
                             .color(UI_INK),
                     )
-                    .fill(if self.use_acrylic_glass {
-                        UI_GLASS_INPUT
-                    } else {
-                        UI_SURFACE_SUBTLE
-                    })
-                    .stroke(Stroke::new(
-                        1.0_f32,
-                        if self.use_acrylic_glass {
-                            UI_GLASS_RIM
-                        } else {
-                            UI_BORDER
-                        },
-                    ))
+                    .fill(UI_SURFACE_SUBTLE)
+                    .stroke(Stroke::new(1.0_f32, UI_BORDER))
                     .corner_radius(CornerRadius::same(99));
                     if ui
                         .add(dir_btn)
@@ -1484,27 +1398,17 @@ impl InstallerApp {
                     let is_failed = matches!(item.status, InstallStatus::Failed(_));
 
                     let (row_bg, row_stroke, row_shadow) = if is_active_blue {
-                        (
-                            Color32::from_rgba_unmultiplied(96, 165, 250, 230),
-                            Stroke::NONE,
-                            royal_blue_shadow(),
-                        )
+                        (UI_BLUE, Stroke::NONE, royal_blue_shadow())
                     } else if is_failed {
                         (
                             UI_CORAL_SOFT,
-                            Stroke::new(1.0_f32, UI_CORAL_BORDER),
+                            Stroke::new(1.0_f32, Color32::from_rgb(252, 202, 202)),
                             Shadow::NONE,
                         )
                     } else if item.selected {
                         (
                             UI_SELECTED_BG,
-                            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(147, 197, 253, 200)),
-                            Shadow::NONE,
-                        )
-                    } else if self.use_acrylic_glass {
-                        (
-                            UI_GLASS_CARD,
-                            Stroke::new(1.0_f32, UI_GLASS_RIM),
+                            Stroke::new(1.0_f32, Color32::from_rgb(218, 231, 255)),
                             Shadow::NONE,
                         )
                     } else {
@@ -1672,18 +1576,14 @@ impl InstallerApp {
 
                                         ui.add_space(12.0);
 
-                                        // 透亮磨砂细线静默参数输入槽
+                                        // 极简白底细线静默参数输入槽
                                         let input_bg = if is_active_blue {
-                                            Color32::from_rgba_unmultiplied(255, 255, 255, 38)
-                                        } else if self.use_acrylic_glass {
-                                            UI_GLASS_INPUT
+                                            Color32::from_rgba_unmultiplied(255, 255, 255, 34)
                                         } else {
                                             UI_WHITE
                                         };
                                         let input_stroke = if is_active_blue {
                                             Stroke::NONE
-                                        } else if self.use_acrylic_glass {
-                                            Stroke::new(1.0_f32, UI_GLASS_RIM)
                                         } else {
                                             Stroke::new(1.0_f32, UI_BORDER)
                                         };
@@ -1723,8 +1623,8 @@ impl InstallerApp {
                             });
                         });
 
-                    // 玻璃模式下行卡自带白边呼吸间距；纯白模式下画极淡底线
-                    if !self.use_acrylic_glass && !is_active_blue && !item.selected && !is_failed {
+                    // 极淡行间呼吸缝隙与微弱底线（未选中且非蓝卡时）
+                    if !is_active_blue && !item.selected && !is_failed {
                         let rect = ui.available_rect_before_wrap();
                         ui.painter().line_segment(
                             [
@@ -1734,7 +1634,7 @@ impl InstallerApp {
                             Stroke::new(1.0_f32, Color32::from_rgb(243, 245, 249)),
                         );
                     }
-                    ui.add_space(if self.use_acrylic_glass { 6.0 } else { 4.0 });
+                    ui.add_space(4.0);
                 }
             });
     }
@@ -1832,27 +1732,17 @@ impl InstallerApp {
                     let is_failed = matches!(item.status, ExtractStatus::Failed(_));
 
                     let (row_bg, row_stroke, row_shadow) = if is_active_blue {
-                        (
-                            Color32::from_rgba_unmultiplied(96, 165, 250, 230),
-                            Stroke::NONE,
-                            royal_blue_shadow(),
-                        )
+                        (UI_BLUE, Stroke::NONE, royal_blue_shadow())
                     } else if is_failed {
                         (
                             UI_CORAL_SOFT,
-                            Stroke::new(1.0_f32, UI_CORAL_BORDER),
+                            Stroke::new(1.0_f32, Color32::from_rgb(252, 202, 202)),
                             Shadow::NONE,
                         )
                     } else if item.selected {
                         (
                             UI_SELECTED_BG,
-                            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(147, 197, 253, 200)),
-                            Shadow::NONE,
-                        )
-                    } else if self.use_acrylic_glass {
-                        (
-                            UI_GLASS_CARD,
-                            Stroke::new(1.0_f32, UI_GLASS_RIM),
+                            Stroke::new(1.0_f32, Color32::from_rgb(218, 231, 255)),
                             Shadow::NONE,
                         )
                     } else {
@@ -2283,20 +2173,9 @@ impl InstallerApp {
             .fixed_size(Vec2::new(modal_w, modal_h))
             .frame(
                 egui::Frame::NONE
-                    .fill(if self.use_acrylic_glass {
-                        UI_GLASS_MODAL
-                    } else {
-                        UI_WHITE
-                    })
+                    .fill(UI_WHITE)
                     .corner_radius(CornerRadius::same(16))
-                    .stroke(Stroke::new(
-                        1.0_f32,
-                        if self.use_acrylic_glass {
-                            UI_GLASS_RIM
-                        } else {
-                            UI_BORDER
-                        },
-                    ))
+                    .stroke(Stroke::new(1.0_f32, UI_BORDER))
                     .shadow(Shadow {
                         offset: [0, 18],
                         blur: 44,
@@ -2340,20 +2219,9 @@ impl InstallerApp {
                             });
                             ui.add_space(8.0);
                             egui::Frame::NONE
-                                .fill(if self.use_acrylic_glass {
-                                    UI_GLASS_INPUT
-                                } else {
-                                    UI_WHITE
-                                })
+                                .fill(UI_WHITE)
                                 .corner_radius(CornerRadius::same(99))
-                                .stroke(Stroke::new(
-                                    1.0_f32,
-                                    if self.use_acrylic_glass {
-                                        UI_GLASS_RIM
-                                    } else {
-                                        UI_BORDER
-                                    },
-                                ))
+                                .stroke(Stroke::new(1.0_f32, UI_BORDER))
                                 .inner_margin(Margin::symmetric(12, 5))
                                 .show(ui, |ui| {
                                     ui.add(
@@ -2629,20 +2497,9 @@ impl InstallerApp {
             });
 
         let modal_frame = egui::Frame::NONE
-            .fill(if self.use_acrylic_glass {
-                UI_GLASS_MODAL
-            } else {
-                UI_WHITE
-            })
+            .fill(UI_WHITE)
             .corner_radius(CornerRadius::same(16))
-            .stroke(Stroke::new(
-                1.0_f32,
-                if self.use_acrylic_glass {
-                    UI_GLASS_RIM
-                } else {
-                    UI_BORDER
-                },
-            ))
+            .stroke(Stroke::new(1.0_f32, UI_BORDER))
             .shadow(Shadow {
                 offset: [0, 16],
                 blur: 40,
@@ -2786,20 +2643,9 @@ impl InstallerApp {
 
                             // 详细情况卡片：变动情况 + 包格式统计 + 耗时
                             egui::Frame::NONE
-                                .fill(if self.use_acrylic_glass {
-                                    UI_GLASS_INPUT
-                                } else {
-                                    UI_SURFACE_SUBTLE
-                                })
+                                .fill(UI_SURFACE_SUBTLE)
                                 .corner_radius(CornerRadius::same(10))
-                                .stroke(Stroke::new(
-                                    1.0_f32,
-                                    if self.use_acrylic_glass {
-                                        UI_GLASS_RIM
-                                    } else {
-                                        UI_BORDER
-                                    },
-                                ))
+                                .stroke(Stroke::new(1.0_f32, UI_BORDER))
                                 .inner_margin(Margin::symmetric(14, 10))
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
@@ -2897,11 +2743,7 @@ impl InstallerApp {
             .fixed_size(Vec2::new(modal_w, modal_h))
             .frame(
                 egui::Frame::NONE
-                    .fill(if self.use_acrylic_glass {
-                        UI_GLASS_MODAL
-                    } else {
-                        UI_WHITE
-                    })
+                    .fill(UI_WHITE)
                     .corner_radius(CornerRadius::same(16))
                     .shadow(Shadow {
                         offset: [0, 16],
@@ -2909,14 +2751,7 @@ impl InstallerApp {
                         spread: 0,
                         color: Color32::from_rgba_unmultiplied(20, 30, 60, 42),
                     })
-                    .stroke(Stroke::new(
-                        1.0_f32,
-                        if self.use_acrylic_glass {
-                            UI_GLASS_RIM
-                        } else {
-                            UI_BORDER
-                        },
-                    ))
+                    .stroke(Stroke::new(1.0_f32, UI_BORDER))
                     .inner_margin(Margin::symmetric(26, 22)),
             )
             .show(ctx, |ui| {
@@ -3060,20 +2895,9 @@ impl InstallerApp {
             .fixed_size(Vec2::new(500.0, 0.0))
             .frame(
                 egui::Frame::NONE
-                    .fill(if self.use_acrylic_glass {
-                        UI_GLASS_MODAL
-                    } else {
-                        UI_WHITE
-                    })
+                    .fill(UI_WHITE)
                     .corner_radius(CornerRadius::same(16))
-                    .stroke(Stroke::new(
-                        1.0_f32,
-                        if self.use_acrylic_glass {
-                            UI_GLASS_RIM
-                        } else {
-                            UI_BORDER
-                        },
-                    ))
+                    .stroke(Stroke::new(1.0_f32, UI_BORDER))
                     .shadow(Shadow {
                         offset: [0, 16],
                         blur: 40,
@@ -3527,48 +3351,25 @@ fn setup_chinese_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-fn configure_pure_white_style(ctx: &egui::Context, use_acrylic_glass: bool) {
+fn configure_pure_white_style(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::light();
-    visuals.panel_fill = if use_acrylic_glass {
-        Color32::TRANSPARENT
-    } else {
-        UI_WHITE
-    };
-    visuals.window_fill = if use_acrylic_glass {
-        UI_GLASS_MODAL
-    } else {
-        UI_WHITE
-    };
-    visuals.extreme_bg_color = if use_acrylic_glass {
-        UI_GLASS_INPUT
-    } else {
-        UI_WHITE
-    };
+    visuals.panel_fill = UI_WHITE;
+    visuals.window_fill = UI_WHITE;
+    visuals.extreme_bg_color = UI_WHITE;
     visuals.faint_bg_color = UI_SURFACE_SUBTLE;
     visuals.override_text_color = Some(UI_INK);
     visuals.selection.bg_fill = Color32::from_rgb(219, 234, 254);
     visuals.selection.stroke = Stroke::new(1.0_f32, UI_BLUE);
 
-    let widget_bg = if use_acrylic_glass {
-        UI_GLASS_INPUT
-    } else {
-        UI_WHITE
-    };
-    let widget_stroke = if use_acrylic_glass {
-        UI_GLASS_RIM
-    } else {
-        UI_BORDER
-    };
-
-    visuals.widgets.noninteractive.bg_fill = widget_bg;
+    visuals.widgets.noninteractive.bg_fill = UI_WHITE;
     visuals.widgets.noninteractive.weak_bg_fill = UI_SURFACE_SUBTLE;
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, UI_INK);
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, widget_stroke);
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, UI_BORDER);
 
-    visuals.widgets.inactive.bg_fill = widget_bg;
+    visuals.widgets.inactive.bg_fill = UI_WHITE;
     visuals.widgets.inactive.weak_bg_fill = UI_SURFACE_SUBTLE;
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, UI_SLATE);
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, widget_stroke);
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, UI_BORDER);
     visuals.widgets.inactive.corner_radius = CornerRadius::same(8);
 
     visuals.widgets.hovered.bg_fill = UI_SURFACE_SUBTLE;
@@ -3591,7 +3392,7 @@ fn configure_pure_white_style(ctx: &egui::Context, use_acrylic_glass: bool) {
     style.spacing.item_spacing = Vec2::new(8.0, 6.0);
     style.spacing.button_padding = Vec2::new(10.0, 5.0);
 
-    // 锁定浅色玻璃/白天主题并同时覆写 Light / Dark，保证任何系统主题下都干净通透一致
+    // 锁定纯白白天主题并同时覆写 Light / Dark，保证任何系统主题下都干净通透一致
     ctx.set_theme(egui::Theme::Light);
     ctx.set_style_of(egui::Theme::Light, style.clone());
     ctx.set_style_of(egui::Theme::Dark, style);
