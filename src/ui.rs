@@ -596,9 +596,16 @@ impl InstallerApp {
     fn categories(&self) -> Vec<String> {
         let mut set = BTreeSet::new();
         for item in &self.items {
-            set.insert(item.category.clone());
+            // 根目录文件不再显示令人困惑的「默认」分类，仅保留用户实际建的子文件夹分类
+            if item.category != "默认" {
+                set.insert(item.category.clone());
+            }
         }
-        let mut list = vec!["全部".to_string()];
+        let mut list = vec![
+            "全部".to_string(),
+            "未安装".to_string(),
+            "已安装".to_string(),
+        ];
         list.extend(set);
         list
     }
@@ -968,10 +975,11 @@ impl InstallerApp {
         ui.horizontal(|ui| {
             if self.active_tab == ActiveTab::InstallList {
                 for cat in self.categories() {
-                    let count = if cat == "全部" {
-                        self.items.len()
-                    } else {
-                        self.items.iter().filter(|i| i.category == cat).count()
+                    let count = match cat.as_str() {
+                        "全部" => self.items.len(),
+                        "未安装" => self.items.iter().filter(|i| !i.installed_locally).count(),
+                        "已安装" => self.items.iter().filter(|i| i.installed_locally).count(),
+                        other => self.items.iter().filter(|i| i.category == other).count(),
                     };
                     let active = self.selected_category == cat;
                     if top_cat_pill(ui, &format!("{} ({})", cat, count), active).clicked() {
@@ -1217,8 +1225,13 @@ impl InstallerApp {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 for item in &mut self.items {
-                    if active_cat != "全部" && item.category != active_cat {
-                        continue;
+                    match active_cat.as_str() {
+                        "全部" => {}
+                        "未安装" if item.installed_locally => continue,
+                        "已安装" if !item.installed_locally => continue,
+                        "未安装" | "已安装" => {}
+                        other if item.category != other => continue,
+                        _ => {}
                     }
                     if !query_lower.is_empty()
                         && !item.name.to_lowercase().contains(&query_lower)
@@ -1301,15 +1314,20 @@ impl InstallerApp {
                                     });
 
                                     ui.add_space(2.0);
-                                    ui.label(
-                                        RichText::new(format!(
+                                    let meta_line = if item.category == "默认" {
+                                        format!("{}  ·  {}", item.kind.label(), item.size_display())
+                                    } else {
+                                        format!(
                                             "{}  ·  {}  ·  {}",
                                             item.category,
                                             item.kind.label(),
                                             item.size_display()
-                                        ))
-                                        .size(11.5)
-                                        .color(meta_col),
+                                        )
+                                    };
+                                    ui.label(
+                                        RichText::new(meta_line)
+                                            .size(11.5)
+                                            .color(meta_col),
                                     );
 
                                     if let InstallStatus::Failed(ref err) = item.status {
