@@ -21,7 +21,22 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub enum WorkerEvent {
     ItemStatus { rel_path: String, status: InstallStatus },
     Log(String),
-    Finished { success: usize, failed: usize, skipped: usize },
+    Finished {
+        success: usize,
+        failed: usize,
+        skipped: usize,
+        failed_details: Vec<(String, String)>,
+        report_path: Option<PathBuf>,
+    },
+}
+
+struct TaskRecord {
+    name: String,
+    kind: String,
+    package_path: String,
+    silent_args: String,
+    outcome: String,
+    reason: Option<String>,
 }
 
 pub struct InstallHandle {
@@ -48,12 +63,100 @@ pub fn start_install_queue(
         let mut success = 0usize;
         let mut failed = 0usize;
         let mut skipped = 0usize;
+        let mut failed_details: Vec<(String, String)> = Vec::new();
+        let mut task_records: Vec<TaskRecord> = Vec::new();
+        let mut session_logs: Vec<String> = Vec::new();
 
+        let started_at = Local::now();
         let log_path = log_file_path;
-        send_log(&tx, &log_path, format!("开始批量安装，共 {} 个任务", items.len()));
+        let target_root = Path::new(install_dir.trim());
+
+        #[cfg(target_os = "windows")]
+        let free_before = crate::model::win_pos::disk_space_for_path(target_root);
+        #[cfg(not(target_os = "windows"))]
+        let free_before: Option<(u64, u64)> = None;
+
+        let space_note = free_before
+            .map(|(avail, total)| {
+                format!(
+                    "（目标盘剩余 {} / 总计 {}）",
+                    crate::model::format_bytes_human(avail),
+                    crate::model::format_bytes_human(total)
+                )
+            })
+            .unwrap_or_default();
+
+        record_log(
+            &tx,
+            &log_path,
+            &mut session_logs,
+            format!(
+                "开始批量安装，共 {} 个任务，目标目录: {}{}",
+                items.len(),
+                install_dir,
+                space_note
+            ),
+        );
+
+        // 先校验目标安装根目录可写，避免整批任务因盘符只读/无权限逐个失败
+        let needs_install_dir = items
+            .iter()
+            .any(|it| it.kind == InstallerKind::ZipPortable || apply_install_dir);
+        if needs_install_dir && !install_dir.trim().is_empty() && !crate::model::is_dir_writable(target_root)
+        {
+            let err_msg = format!(
+                "目标目录无写入权限或磁盘只读（{}），请点顶部「安装到」切换到其他可用磁盘",
+                target_root.display()
+            );
+            record_log(&tx, &log_path, &mut session_logs, err_msg.clone());
+            let total = items.len();
+            for item in items {
+                failed_details.push((item.name.clone(), err_msg.clone()));
+                task_records.push(TaskRecord {
+                    name: item.name.clone(),
+                    kind: item.kind.label().to_string(),
+                    package_path: item.full_path.display().to_string(),
+                    silent_args: item.silent_args.clone(),
+                    outcome: "失败".to_string(),
+                    reason: Some(err_msg.clone()),
+                });
+                let _ = tx.send(WorkerEvent::ItemStatus {
+                    rel_path: item.rel_path,
+                    status: InstallStatus::Failed(err_msg.clone()),
+                });
+            }
+            let report_path = write_troubleshooting_report(
+                &log_path,
+                started_at,
+                &install_dir,
+                free_before,
+                free_before,
+                0,
+                total,
+                0,
+                &task_records,
+                &session_logs,
+            );
+            let _ = tx.send(WorkerEvent::Finished {
+                success: 0,
+                failed: total,
+                skipped: 0,
+                failed_details,
+                report_path,
+            });
+            return;
+        }
 
         for item in items {
             if stop_flag.load(Ordering::SeqCst) {
+                task_records.push(TaskRecord {
+                    name: item.name.clone(),
+                    kind: item.kind.label().to_string(),
+                    package_path: item.full_path.display().to_string(),
+                    silent_args: item.silent_args.clone(),
+                    outcome: "跳过".to_string(),
+                    reason: Some("队列已停止".to_string()),
+                });
                 let _ = tx.send(WorkerEvent::ItemStatus {
                     rel_path: item.rel_path.clone(),
                     status: InstallStatus::Skipped,
@@ -67,46 +170,77 @@ pub fn start_install_queue(
                 rel_path: item.rel_path.clone(),
                 status: InstallStatus::Installing,
             });
-            send_log(
+            record_log(
                 &tx,
                 &log_path,
+                &mut session_logs,
                 format!("正在安装 [{}] ({})...", item.name, item.kind.label()),
             );
 
-            let result = match item.kind {
-                InstallerKind::ZipPortable => install_zip(
-                    &item,
-                    &install_dir,
-                    create_shortcut_for_zip,
-                    &skip_flag,
-                    &stop_flag,
-                    &tx,
-                    &log_path,
-                ),
-                InstallerKind::Msi => install_msi(
-                    &item,
-                    &install_dir,
-                    apply_install_dir,
-                    &skip_flag,
-                    &stop_flag,
-                    &tx,
-                    &log_path,
-                ),
-                _ => install_exe(
-                    &item,
-                    &install_dir,
-                    apply_install_dir,
-                    &skip_flag,
-                    &stop_flag,
-                    &tx,
-                    &log_path,
-                ),
+            // 安装前检测磁盘剩余空间，空间不足直接给出明确中文原因并跳过损坏写入
+            #[cfg(target_os = "windows")]
+            let pre_space_err = if item.kind == InstallerKind::ZipPortable || apply_install_dir {
+                check_disk_space_for_item(&item, target_root)
+            } else {
+                None
+            };
+            #[cfg(not(target_os = "windows"))]
+            let pre_space_err: Option<String> = None;
+
+            let result = if let Some(space_err) = pre_space_err {
+                InstallOutcome::Failed(space_err)
+            } else {
+                match item.kind {
+                    InstallerKind::ZipPortable => install_zip(
+                        &item,
+                        &install_dir,
+                        create_shortcut_for_zip,
+                        &skip_flag,
+                        &stop_flag,
+                        &tx,
+                        &log_path,
+                        &mut session_logs,
+                    ),
+                    InstallerKind::Msi => install_msi(
+                        &item,
+                        &install_dir,
+                        apply_install_dir,
+                        &skip_flag,
+                        &stop_flag,
+                        &tx,
+                        &log_path,
+                        &mut session_logs,
+                    ),
+                    _ => install_exe(
+                        &item,
+                        &install_dir,
+                        apply_install_dir,
+                        &skip_flag,
+                        &stop_flag,
+                        &tx,
+                        &log_path,
+                        &mut session_logs,
+                    ),
+                }
             };
 
             match result {
                 InstallOutcome::Success => {
                     success += 1;
-                    send_log(&tx, &log_path, format!("[{}] 安装成功", item.name));
+                    record_log(
+                        &tx,
+                        &log_path,
+                        &mut session_logs,
+                        format!("[{}] 安装成功", item.name),
+                    );
+                    task_records.push(TaskRecord {
+                        name: item.name.clone(),
+                        kind: item.kind.label().to_string(),
+                        package_path: item.full_path.display().to_string(),
+                        silent_args: item.silent_args.clone(),
+                        outcome: "成功".to_string(),
+                        reason: None,
+                    });
                     let _ = tx.send(WorkerEvent::ItemStatus {
                         rel_path: item.rel_path,
                         status: InstallStatus::Success,
@@ -114,7 +248,20 @@ pub fn start_install_queue(
                 }
                 InstallOutcome::Skipped => {
                     skipped += 1;
-                    send_log(&tx, &log_path, format!("[{}] 已手动跳过", item.name));
+                    record_log(
+                        &tx,
+                        &log_path,
+                        &mut session_logs,
+                        format!("[{}] 已手动跳过", item.name),
+                    );
+                    task_records.push(TaskRecord {
+                        name: item.name.clone(),
+                        kind: item.kind.label().to_string(),
+                        package_path: item.full_path.display().to_string(),
+                        silent_args: item.silent_args.clone(),
+                        outcome: "跳过".to_string(),
+                        reason: Some("手动跳过".to_string()),
+                    });
                     let _ = tx.send(WorkerEvent::ItemStatus {
                         rel_path: item.rel_path,
                         status: InstallStatus::Skipped,
@@ -122,7 +269,21 @@ pub fn start_install_queue(
                 }
                 InstallOutcome::Failed(msg) => {
                     failed += 1;
-                    send_log(&tx, &log_path, format!("[{}] 安装失败: {}", item.name, msg));
+                    record_log(
+                        &tx,
+                        &log_path,
+                        &mut session_logs,
+                        format!("[{}] 安装失败: {}", item.name, msg),
+                    );
+                    failed_details.push((item.name.clone(), msg.clone()));
+                    task_records.push(TaskRecord {
+                        name: item.name.clone(),
+                        kind: item.kind.label().to_string(),
+                        package_path: item.full_path.display().to_string(),
+                        silent_args: item.silent_args.clone(),
+                        outcome: "失败".to_string(),
+                        reason: Some(msg.clone()),
+                    });
                     let _ = tx.send(WorkerEvent::ItemStatus {
                         rel_path: item.rel_path,
                         status: InstallStatus::Failed(msg),
@@ -131,18 +292,48 @@ pub fn start_install_queue(
             }
         }
 
-        send_log(
+        #[cfg(target_os = "windows")]
+        let free_after = crate::model::win_pos::disk_space_for_path(target_root);
+        #[cfg(not(target_os = "windows"))]
+        let free_after: Option<(u64, u64)> = None;
+
+        record_log(
             &tx,
             &log_path,
+            &mut session_logs,
             format!(
                 "全部任务结束：成功 {}，失败 {}，跳过 {}",
                 success, failed, skipped
             ),
         );
+
+        let report_path = write_troubleshooting_report(
+            &log_path,
+            started_at,
+            &install_dir,
+            free_before,
+            free_after,
+            success,
+            failed,
+            skipped,
+            &task_records,
+            &session_logs,
+        );
+        if let Some(ref rp) = report_path {
+            record_log(
+                &tx,
+                &log_path,
+                &mut session_logs,
+                format!("已生成独立排查报告: {}", rp.display()),
+            );
+        }
+
         let _ = tx.send(WorkerEvent::Finished {
             success,
             failed,
             skipped,
+            failed_details,
+            report_path,
         });
     });
 
@@ -159,6 +350,7 @@ enum InstallOutcome {
     Failed(String),
 }
 
+#[allow(clippy::too_many_arguments)]
 fn install_msi(
     item: &AppItem,
     install_dir: &str,
@@ -167,6 +359,7 @@ fn install_msi(
     stop_flag: &Arc<AtomicBool>,
     tx: &Sender<WorkerEvent>,
     log_path: &Path,
+    session_logs: &mut Vec<String>,
 ) -> InstallOutcome {
     let mut cmd = Command::new("msiexec");
     cmd.arg("/i").arg(&item.full_path);
@@ -202,9 +395,10 @@ fn install_msi(
         display_parts.push(raw_dir.clone());
     }
 
-    send_log(
+    record_log(
         tx,
         log_path,
+        session_logs,
         format!(
             "执行命令: msiexec /i \"{}\" {}",
             item.full_path.display(),
@@ -221,10 +415,11 @@ fn install_msi(
 
     match cmd.spawn() {
         Ok(child) => wait_child(child, skip_flag, stop_flag),
-        Err(e) => InstallOutcome::Failed(format!("无法启动 msiexec: {}", e)),
+        Err(e) => InstallOutcome::Failed(format!("无法启动 msiexec: {}", explain_io_error(&e))),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn install_exe(
     item: &AppItem,
     install_dir: &str,
@@ -233,6 +428,7 @@ fn install_exe(
     stop_flag: &Arc<AtomicBool>,
     tx: &Sender<WorkerEvent>,
     log_path: &Path,
+    session_logs: &mut Vec<String>,
 ) -> InstallOutcome {
     let mut cmd = Command::new(&item.full_path);
     let extra_args = split_args(&item.silent_args);
@@ -296,9 +492,10 @@ fn install_exe(
     }
     let full_args_display = full_args_parts.join(" ");
 
-    send_log(
+    record_log(
         tx,
         log_path,
+        session_logs,
         format!(
             "执行命令: \"{}\" {}",
             item.full_path.display(),
@@ -315,9 +512,10 @@ fn install_exe(
         Ok(child) => wait_child(child, skip_flag, stop_flag),
         Err(e) if e.raw_os_error() == Some(740) => {
             // 需要管理员提权时，自动通过 PowerShell RunAs 触发 UAC 启动
-            send_log(
+            record_log(
                 tx,
                 log_path,
+                session_logs,
                 format!("[{}] 需要管理员权限，正在触发 UAC 提权安装...", item.name),
             );
             spawn_elevated_exe(
@@ -327,7 +525,7 @@ fn install_exe(
                 stop_flag,
             )
         }
-        Err(e) => InstallOutcome::Failed(format!("无法启动安装程序: {}", e)),
+        Err(e) => InstallOutcome::Failed(format!("无法启动安装程序: {}", explain_io_error(&e))),
     }
 }
 
@@ -381,7 +579,7 @@ fn wait_child(
                 if code == 0 || code == 3010 || code == 1641 {
                     return InstallOutcome::Success;
                 } else {
-                    return InstallOutcome::Failed(format!("退出码 {}", code));
+                    return InstallOutcome::Failed(explain_exit_code(code));
                 }
             }
             Ok(None) => thread::sleep(Duration::from_millis(150)),
@@ -390,6 +588,7 @@ fn wait_child(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn install_zip(
     item: &AppItem,
     portable_dir: &str,
@@ -398,28 +597,53 @@ fn install_zip(
     stop_flag: &Arc<AtomicBool>,
     tx: &Sender<WorkerEvent>,
     log_path: &Path,
+    session_logs: &mut Vec<String>,
 ) -> InstallOutcome {
     let safe_folder = sanitize_filename(&item.name);
     let target_dir = PathBuf::from(portable_dir).join(&safe_folder);
     if let Err(e) = fs::create_dir_all(&target_dir) {
-        return InstallOutcome::Failed(format!("无法创建解压目录 {}: {}", target_dir.display(), e));
+        return InstallOutcome::Failed(format!(
+            "无法创建解压目录 {}: {}",
+            target_dir.display(),
+            explain_io_error(&e)
+        ));
     }
 
-    send_log(
+    record_log(
         tx,
         log_path,
+        session_logs,
         format!("正在解压到: {}", target_dir.display()),
     );
 
     let file = match File::open(&item.full_path) {
         Ok(f) => f,
-        Err(e) => return InstallOutcome::Failed(format!("打开压缩包失败: {}", e)),
+        Err(e) => return InstallOutcome::Failed(format!("打开压缩包失败: {}", explain_io_error(&e))),
     };
 
     let mut archive = match zip::ZipArchive::new(file) {
         Ok(a) => a,
-        Err(e) => return InstallOutcome::Failed(format!("解析 ZIP 失败: {}", e)),
+        Err(e) => return InstallOutcome::Failed(format!("ZIP 文件损坏或格式不支持: {}", e)),
     };
+
+    // 精确累计 ZIP 解压后实际所需字节数，与目标盘剩余空间比对，空间不足立即明确提示
+    let mut unpacked_total: u64 = 0;
+    for i in 0..archive.len() {
+        if let Ok(entry) = archive.by_index_raw(i) {
+            unpacked_total = unpacked_total.saturating_add(entry.size());
+        }
+    }
+    #[cfg(target_os = "windows")]
+    if let Some((avail, _)) = crate::model::win_pos::disk_space_for_path(&target_dir) {
+        let needed = unpacked_total.saturating_add(32 * 1024 * 1024);
+        if avail < needed {
+            return InstallOutcome::Failed(format!(
+                "目标磁盘空间不足：解压需 {}，当前仅剩 {}，请切换安装目录或清理磁盘",
+                crate::model::format_bytes_human(unpacked_total),
+                crate::model::format_bytes_human(avail)
+            ));
+        }
+    }
 
     let mut exe_candidates: Vec<PathBuf> = Vec::new();
     let mut copy_buf = vec![0u8; 256 * 1024];
@@ -456,7 +680,7 @@ fn install_zip(
             }
             let mut out_file = match File::create(&out_path) {
                 Ok(f) => f,
-                Err(e) => return InstallOutcome::Failed(format!("写入文件失败: {}", e)),
+                Err(e) => return InstallOutcome::Failed(format!("写入文件失败: {}", explain_io_error(&e))),
             };
             loop {
                 if skip_flag.load(Ordering::SeqCst) || stop_flag.load(Ordering::SeqCst) {
@@ -466,7 +690,10 @@ fn install_zip(
                     Ok(0) => break,
                     Ok(n) => {
                         if let Err(e) = out_file.write_all(&copy_buf[..n]) {
-                            return InstallOutcome::Failed(format!("解压文件失败: {}", e));
+                            return InstallOutcome::Failed(format!(
+                                "解压写入失败: {}",
+                                explain_io_error(&e)
+                            ));
                         }
                     }
                     Err(e) => return InstallOutcome::Failed(format!("解压读取失败: {}", e)),
@@ -500,13 +727,19 @@ fn install_zip(
     if create_shortcut {
         if let Some(exe_path) = main_exe {
             if let Err(e) = create_desktop_shortcut(&item.name, &exe_path) {
-                send_log(
+                record_log(
                     tx,
                     log_path,
+                    session_logs,
                     format!("创建桌面快捷方式失败（不影响使用）: {}", e),
                 );
             } else {
-                send_log(tx, log_path, format!("已创建桌面快捷方式: {}.lnk", item.name));
+                record_log(
+                    tx,
+                    log_path,
+                    session_logs,
+                    format!("已创建桌面快捷方式: {}.lnk", sanitize_filename(&item.name)),
+                );
             }
         }
     }
@@ -619,9 +852,173 @@ fn split_args(input: &str) -> Vec<String> {
     args
 }
 
-fn send_log(tx: &Sender<WorkerEvent>, log_path: &Path, msg: String) {
+#[cfg(target_os = "windows")]
+fn check_disk_space_for_item(item: &AppItem, target_root: &Path) -> Option<String> {
+    let (avail, _) = crate::model::win_pos::disk_space_for_path(target_root)?;
+    // EXE/MSI 安装包预估至少需要安装包体积 2 倍 + 64MB 缓冲；ZIP 在 install_zip 里再做精确校验
+    let min_needed = if item.kind == InstallerKind::ZipPortable {
+        item.size_bytes.saturating_add(32 * 1024 * 1024)
+    } else {
+        item.size_bytes
+            .saturating_mul(2)
+            .saturating_add(64 * 1024 * 1024)
+    };
+    if avail < min_needed {
+        Some(format!(
+            "磁盘空间不足：目标盘仅剩 {}，安装 [{}] 预计至少需要 {}，请换盘或清理磁盘",
+            crate::model::format_bytes_human(avail),
+            item.name,
+            crate::model::format_bytes_human(min_needed)
+        ))
+    } else {
+        None
+    }
+}
+
+fn explain_io_error(e: &std::io::Error) -> String {
+    match e.raw_os_error() {
+        Some(112) => "目标磁盘空间不足 (错误 112)，请清理磁盘或更换安装盘符".to_string(),
+        Some(5) => "拒绝访问 (错误 5)：目录只读、权限不足或被安全软件拦截".to_string(),
+        Some(3) => "系统找不到指定路径 (错误 3)：目标盘符可能不存在".to_string(),
+        Some(32) => "文件正在被其他程序占用 (错误 32)，请先关闭正在运行的该软件".to_string(),
+        Some(206) => "文件路径过长 (错误 206)，请将安装目录改短（如 D:\\Apps）".to_string(),
+        _ => e.to_string(),
+    }
+}
+
+fn explain_exit_code(code: i32) -> String {
+    match code {
+        1 => "安装程序异常退出 (退出码 1)，可能是静默参数不兼容或目标路径不可写".to_string(),
+        2 => "用户取消安装或命令行参数无效 (退出码 2)".to_string(),
+        5 => "权限不足或目标目录不可写 (退出码 5)".to_string(),
+        112 => "目标磁盘空间不足 (退出码 112)".to_string(),
+        1223 => "用户取消了 UAC 提权或安装操作 (退出码 1223)".to_string(),
+        1602 => "用户主动取消了 MSI 安装 (退出码 1602)".to_string(),
+        1603 => "MSI 安装严重错误 (退出码 1603)：常见原因包括磁盘空间不足、目标目录不可写或旧版本冲突".to_string(),
+        1618 => "系统后台有其他安装程序正在运行 (退出码 1618)，请稍后重试".to_string(),
+        1619 => "安装包无法打开或已损坏 (退出码 1619)".to_string(),
+        1625 => "系统策略禁止安装此包 (退出码 1625)".to_string(),
+        1638 => "本机已安装该软件的另一版本，请先卸载旧版 (退出码 1638)".to_string(),
+        _ => format!("安装程序返回非零退出码 {}（可清空静默参数改为手动界面安装排查）", code),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_troubleshooting_report(
+    log_path: &Path,
+    started_at: chrono::DateTime<Local>,
+    install_dir: &str,
+    free_before: Option<(u64, u64)>,
+    free_after: Option<(u64, u64)>,
+    success: usize,
+    failed: usize,
+    skipped: usize,
+    records: &[TaskRecord],
+    session_logs: &[String],
+) -> Option<PathBuf> {
+    let report_dir = log_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("reports");
+    let _ = fs::create_dir_all(&report_dir);
+    let stamp = started_at.format("%Y%m%d-%H%M%S");
+    let report_path = report_dir.join(format!("install-report-{}.txt", stamp));
+
+    #[cfg(target_os = "windows")]
+    let os_build = crate::model::win_pos::windows_build_number();
+    #[cfg(not(target_os = "windows"))]
+    let os_build = 0u32;
+
+    let mut out = String::new();
+    out.push_str("======================================================================\r\n");
+    out.push_str(&format!(
+        "  熊猫装机盒 v{} 批量安装排查报告\r\n",
+        env!("CARGO_PKG_VERSION")
+    ));
+    out.push_str("======================================================================\r\n");
+    out.push_str(&format!(
+        "开始时间: {}\r\n结束时间: {}\r\n系统版本: Windows Build {}\r\n目标目录: {}\r\n",
+        started_at.format("%Y-%m-%d %H:%M:%S"),
+        Local::now().format("%Y-%m-%d %H:%M:%S"),
+        os_build,
+        install_dir
+    ));
+    if let Some((avail, total)) = free_before {
+        out.push_str(&format!(
+            "安装前磁盘空间: 剩余 {} / 总计 {}\r\n",
+            crate::model::format_bytes_human(avail),
+            crate::model::format_bytes_human(total)
+        ));
+    }
+    if let Some((avail, total)) = free_after {
+        out.push_str(&format!(
+            "安装后磁盘空间: 剩余 {} / 总计 {}\r\n",
+            crate::model::format_bytes_human(avail),
+            crate::model::format_bytes_human(total)
+        ));
+    }
+    out.push_str(&format!(
+        "任务统计: 共 {} 项 | 成功 {} | 失败 {} | 跳过 {}\r\n\r\n",
+        records.len(),
+        success,
+        failed,
+        skipped
+    ));
+
+    if failed > 0 {
+        out.push_str("------------------------ 失败项目与原因排查 ------------------------\r\n");
+        for (i, rec) in records.iter().filter(|r| r.outcome == "失败").enumerate() {
+            out.push_str(&format!(
+                "{}. [{}] ({})\r\n   安装包: {}\r\n   静默参数: {}\r\n   失败原因: {}\r\n\r\n",
+                i + 1,
+                rec.name,
+                rec.kind,
+                rec.package_path,
+                if rec.silent_args.trim().is_empty() {
+                    "(无 - 手动模式)"
+                } else {
+                    &rec.silent_args
+                },
+                rec.reason.as_deref().unwrap_or("未知错误")
+            ));
+        }
+    }
+
+    out.push_str("-------------------------- 全部任务明细 --------------------------\r\n");
+    for (i, rec) in records.iter().enumerate() {
+        let extra = rec
+            .reason
+            .as_deref()
+            .map(|r| format!(" — {}", r))
+            .unwrap_or_default();
+        out.push_str(&format!(
+            "{:02}. [{}] {} ({}){}\r\n",
+            i + 1,
+            rec.outcome,
+            rec.name,
+            rec.kind,
+            extra
+        ));
+    }
+
+    out.push_str("\r\n-------------------------- 完整运行日志 --------------------------\r\n");
+    for line in session_logs {
+        out.push_str(line);
+        out.push_str("\r\n");
+    }
+
+    fs::write(&report_path, out).ok().map(|()| report_path)
+}
+
+fn record_log(
+    tx: &Sender<WorkerEvent>,
+    log_path: &Path,
+    session_logs: &mut Vec<String>,
+    msg: String,
+) {
     let ts = Local::now().format("%H:%M:%S");
     let line = format!("[{}] {}", ts, msg);
+    session_logs.push(line.clone());
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(log_path) {
         let _ = writeln!(f, "{}", line);
     }

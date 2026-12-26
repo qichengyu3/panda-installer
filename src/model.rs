@@ -110,14 +110,40 @@ pub struct SavedConfig {
     pub apps: Vec<SavedAppEntry>,
 }
 
+/// 真实探测指定目录是否具备创建与写入权限（防止 D 盘为光驱、只读恢复分区或受权限保护时报错 os error 5）
+pub fn is_dir_writable(dir: &std::path::Path) -> bool {
+    let existed = dir.exists();
+    if !existed && std::fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let probe = dir.join(format!(".panda-write-probe-{}", std::process::id()));
+    let ok = std::fs::write(&probe, b"ok").is_ok();
+    let _ = std::fs::remove_file(&probe);
+    if !existed && !ok {
+        let _ = std::fs::remove_dir(dir);
+    }
+    ok
+}
+
 pub fn default_install_dir() -> String {
     #[cfg(target_os = "windows")]
     {
-        if win_pos::is_fixed_drive_available("D:\\") {
-            "D:\\Software".to_string()
-        } else {
-            "C:\\Software".to_string()
+        for letter in ['D', 'E', 'F', 'C'] {
+            let root = format!("{}:\\", letter);
+            if win_pos::is_fixed_drive_available(&root) {
+                let candidate = format!("{}:\\Software", letter);
+                if is_dir_writable(std::path::Path::new(&candidate)) {
+                    return candidate;
+                }
+            }
         }
+        if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+            let fallback = std::path::PathBuf::from(local_app).join("PandaSoftware");
+            if is_dir_writable(&fallback) {
+                return fallback.display().to_string();
+            }
+        }
+        "C:\\Software".to_string()
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -125,7 +151,7 @@ pub fn default_install_dir() -> String {
     }
 }
 
-/// 校验安装目录所在盘符是否存在；若旧电脑配置指向不存在的盘符（如新机只有 C 盘），自动回退到本机可用默认目录
+/// 校验安装目录是否在本机存在且真正可写；若旧电脑配置指向只读盘/无权限盘/不存在盘，自动回退到首个可写固定盘
 pub fn ensure_valid_install_dir(raw: &str) -> (String, bool) {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -133,10 +159,11 @@ pub fn ensure_valid_install_dir(raw: &str) -> (String, bool) {
     }
     #[cfg(target_os = "windows")]
     {
+        let path = std::path::Path::new(trimmed);
         let bytes = trimmed.as_bytes();
         if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
             let root = format!("{}:\\", (bytes[0] as char).to_ascii_uppercase());
-            if !std::path::Path::new(&root).exists() {
+            if !std::path::Path::new(&root).exists() || !is_dir_writable(path) {
                 return (default_install_dir(), true);
             }
         }
@@ -308,6 +335,12 @@ pub mod win_pos {
     extern "system" {
         fn GetCurrentProcessId() -> u32;
         fn GetDriveTypeW(lp_root_path_name: *const u16) -> u32;
+        fn GetDiskFreeSpaceExW(
+            lp_directory_name: *const u16,
+            lp_free_bytes_available_to_caller: *mut u64,
+            lp_total_number_of_bytes: *mut u64,
+            lp_total_number_of_free_bytes: *mut u64,
+        ) -> i32;
         fn GetModuleHandleA(lp_module_name: *const i8) -> *mut c_void;
         fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const i8) -> *mut c_void;
     }
@@ -377,6 +410,32 @@ pub mod win_pos {
     pub fn is_fixed_drive_available(root: &str) -> bool {
         let wide: Vec<u16> = root.encode_utf16().chain(std::iter::once(0)).collect();
         unsafe { GetDriveTypeW(wide.as_ptr()) == DRIVE_FIXED }
+    }
+
+    /// 查询指定路径所在磁盘的当前可用空间与总空间（字节）
+    pub fn disk_space_for_path(path: &std::path::Path) -> Option<(u64, u64)> {
+        // 即使目标子目录尚未创建，提取盘符根（如 D:\）依然可以准确查到剩余空间
+        let probe_str = {
+            let s = path.display().to_string();
+            let bytes = s.as_bytes();
+            if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+                format!("{}:\\", (bytes[0] as char).to_ascii_uppercase())
+            } else {
+                s
+            }
+        };
+        let wide: Vec<u16> = probe_str.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut avail: u64 = 0;
+        let mut total: u64 = 0;
+        let mut free: u64 = 0;
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(wide.as_ptr(), &mut avail, &mut total, &mut free) != 0
+        };
+        if ok {
+            Some((avail, total))
+        } else {
+            None
+        }
     }
 
     /// 通过 Win32 SHGetKnownFolderPath 精准读取已知目录（自动兼容 OneDrive 重定向桌面/自定义下载目录）
@@ -689,6 +748,17 @@ pub fn stem_contains_version(stem: &str, ver: &str) -> bool {
         return true;
     }
     false
+}
+
+pub fn format_bytes_human(bytes: u64) -> String {
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else {
+        format!("{:.0} MB", b / MB)
+    }
 }
 
 /// 将版本号干净地拼接到文件名主干上（若已包含则不重复拼）
