@@ -118,6 +118,7 @@ pub(super) fn install_msi(
         Ok(child) => wait_child(
             child,
             ChildKind::MsiExec,
+            &item.kind,
             &item.name,
             &item.rel_path,
             my_skip_gen,
@@ -188,10 +189,7 @@ pub(super) fn install_exe_with_retry(
 
     if code == Some(5) {
         if item.kind == InstallerKind::InnoSetup {
-            return InstallOutcome::failed_code(
-                5,
-                "Inno Setup 安装过程中被中止或取消 (退出码 5)：常见原因为目标文件被占用、杀软拦截或安装向导被关闭",
-            );
+            return InstallOutcome::failed_code(5, explain_exit_code(&item.kind, 5));
         }
         log_shared(
             tx,
@@ -211,6 +209,7 @@ pub(super) fn install_exe_with_retry(
         return spawn_elevated_exe(
             &item.full_path,
             &args,
+            &item.kind,
             &item.name,
             &item.rel_path,
             my_skip_gen,
@@ -223,43 +222,49 @@ pub(super) fn install_exe_with_retry(
         );
     }
 
-    if !matches!(code, Some(1) | Some(2)) || item.silent_args.trim().is_empty() {
+    let retryable_code = match item.kind {
+        // Inno Setup 退出码 2 为用户取消，不无意义重试；1/4 可能是目录或临时锁问题
+        InstallerKind::InnoSetup => matches!(code, Some(1) | Some(4)),
+        _ => matches!(code, Some(1) | Some(2)),
+    };
+    if !retryable_code || item.silent_args.trim().is_empty() || !apply_install_dir {
         return first;
     }
 
-    let last = first;
-    if stop_flag.load(Ordering::SeqCst) {
-        return InstallOutcome::Stopped;
-    }
-    thread::sleep(Duration::from_secs(3));
-    if stop_flag.load(Ordering::SeqCst) {
-        return InstallOutcome::Stopped;
+    // 响应停止与单行/全局跳过的短步进等待（共 3 秒，100ms 粒度），避免重试冷却期间按钮无响应
+    for _ in 0..30 {
+        if stop_flag.load(Ordering::SeqCst) {
+            return InstallOutcome::Stopped;
+        }
+        if skip_gen.load(Ordering::SeqCst) != my_skip_gen
+            || is_target_skipped(&item.rel_path, skip_targets)
+        {
+            return InstallOutcome::Skipped;
+        }
+        thread::sleep(Duration::from_millis(100));
     }
 
-    if apply_install_dir {
-        log_shared(
-            tx,
-            log_path,
-            shared,
-            format!(
-                "[{}] 安装脚本中止，正在回退为安装器默认目录重试一次（不再传入自定义目录参数）...",
-                item.name
-            ),
-        );
-        return install_exe(
-            item,
-            install_dir,
-            false,
-            my_skip_gen,
-            skip_gen,
-            skip_targets,
-            stop_flag,
-            tx,
-            log_path,
-            shared,
-        );
-    }
-    last
+    log_shared(
+        tx,
+        log_path,
+        shared,
+        format!(
+            "[{}] 安装脚本中止，正在回退为安装器默认目录重试一次（不再传入自定义目录参数）...",
+            item.name
+        ),
+    );
+    install_exe(
+        item,
+        install_dir,
+        false,
+        my_skip_gen,
+        skip_gen,
+        skip_targets,
+        stop_flag,
+        tx,
+        log_path,
+        shared,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -328,6 +333,7 @@ fn install_exe(
         Ok(child) => wait_child(
             child,
             ChildKind::DirectExe,
+            &item.kind,
             &item.name,
             &item.rel_path,
             my_skip_gen,
@@ -351,6 +357,7 @@ fn install_exe(
             spawn_elevated_exe(
                 &item.full_path,
                 &full_args_display,
+                &item.kind,
                 &item.name,
                 &item.rel_path,
                 my_skip_gen,
@@ -389,6 +396,7 @@ pub(super) fn build_elevated_arg_line(
 fn spawn_elevated_exe(
     exe_path: &Path,
     arg_line: &str,
+    installer_kind: &InstallerKind,
     app_name: &str,
     rel_path: &str,
     my_skip_gen: u64,
@@ -435,6 +443,7 @@ fn spawn_elevated_exe(
         Ok(child) => wait_child(
             child,
             ChildKind::ElevatedRunAs,
+            installer_kind,
             app_name,
             rel_path,
             my_skip_gen,
@@ -453,6 +462,7 @@ fn spawn_elevated_exe(
 fn wait_child(
     mut child: Child,
     child_kind: ChildKind,
+    installer_kind: &InstallerKind,
     app_name: &str,
     rel_path: &str,
     my_skip_gen: u64,
@@ -520,7 +530,10 @@ fn wait_child(
                         warning: None,
                     };
                 } else {
-                    return InstallOutcome::failed_code(code, explain_exit_code(code));
+                    return InstallOutcome::failed_code(
+                        code,
+                        explain_exit_code(installer_kind, code),
+                    );
                 }
             }
             Ok(None) => thread::sleep(Duration::from_millis(120)),

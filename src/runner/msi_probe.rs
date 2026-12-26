@@ -51,6 +51,7 @@ mod win_impl {
     const ERROR_SUCCESS: u32 = 0;
     const ERROR_MORE_DATA: u32 = 234;
     const ERROR_NO_MORE_ITEMS: u32 = 259;
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
 
     type MsiOpenDatabaseWFn =
         unsafe extern "system" fn(*const u16, *const u16, *mut u32) -> u32;
@@ -65,6 +66,11 @@ mod win_impl {
     #[link(name = "kernel32")]
     extern "system" {
         fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut c_void;
+        fn LoadLibraryExW(
+            lp_lib_file_name: *const u16,
+            h_file: *mut c_void,
+            dw_flags: u32,
+        ) -> *mut c_void;
         fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const i8) -> *mut c_void;
         fn FreeLibrary(h_lib_module: *mut c_void) -> i32;
     }
@@ -75,9 +81,25 @@ mod win_impl {
     }
 
     impl DllGuard {
-        fn load(name: &str) -> Option<Self> {
-            let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        fn load_abs(abs_path: &str) -> Option<Self> {
+            let wide: Vec<u16> = abs_path.encode_utf16().chain(std::iter::once(0)).collect();
             let hmod = unsafe { LoadLibraryW(wide.as_ptr()) };
+            if hmod.is_null() {
+                None
+            } else {
+                Some(Self { hmod })
+            }
+        }
+
+        fn load_system32_only(dll_name: &str) -> Option<Self> {
+            let wide: Vec<u16> = dll_name.encode_utf16().chain(std::iter::once(0)).collect();
+            let hmod = unsafe {
+                LoadLibraryExW(
+                    wide.as_ptr(),
+                    std::ptr::null_mut(),
+                    LOAD_LIBRARY_SEARCH_SYSTEM32,
+                )
+            };
             if hmod.is_null() {
                 None
             } else {
@@ -137,6 +159,28 @@ mod win_impl {
         }
     }
 
+    /// RAII 封装已打开的 MSI 视图：退出作用域时先调用 `MsiViewClose` 释放结果集，再由字段 `MsiHandle` 自动调用 `MsiCloseHandle`
+    struct MsiViewGuard {
+        view: MsiHandle,
+        view_close: Option<MsiViewCloseFn>,
+    }
+
+    impl MsiViewGuard {
+        fn raw(&self) -> u32 {
+            self.view.raw()
+        }
+    }
+
+    impl Drop for MsiViewGuard {
+        fn drop(&mut self) {
+            if let Some(vc) = self.view_close {
+                unsafe {
+                    let _ = vc(self.view.raw());
+                }
+            }
+        }
+    }
+
     struct MsiApi {
         _dll: DllGuard,
         open_database: MsiOpenDatabaseWFn,
@@ -150,10 +194,11 @@ mod win_impl {
 
     impl MsiApi {
         fn load() -> Option<Self> {
-            // 优先使用 System32 绝对路径，防范当前目录 DLL 劫持
+            // 严格仅从 System32 加载 msi.dll（先绝对路径，失败则使用 LOAD_LIBRARY_SEARCH_SYSTEM32），杜绝当前目录 DLL 劫持
             let dll_path = crate::model::win_system_exe(r"System32\msi.dll");
             let dll_path_str = dll_path.as_os_str().to_string_lossy();
-            let dll = DllGuard::load(&dll_path_str).or_else(|| DllGuard::load("msi.dll"))?;
+            let dll = DllGuard::load_abs(&dll_path_str)
+                .or_else(|| DllGuard::load_system32_only("msi.dll"))?;
 
             let p_open_db = dll.proc_addr(c"MsiOpenDatabaseW")?;
             let p_open_view = dll.proc_addr(c"MsiDatabaseOpenViewW")?;
@@ -212,15 +257,13 @@ mod win_impl {
         if rc != ERROR_SUCCESS {
             return None;
         }
-        let view = MsiHandle::new(raw_view, api.close_handle)?;
+        let view = MsiViewGuard {
+            view: MsiHandle::new(raw_view, api.close_handle)?,
+            view_close: api.view_close,
+        };
 
         let rc = unsafe { (api.view_execute)(view.raw(), 0) };
         if rc != ERROR_SUCCESS {
-            if let Some(vc) = api.view_close {
-                unsafe {
-                    let _ = vc(view.raw());
-                }
-            }
             return None;
         }
 
@@ -246,6 +289,7 @@ mod win_impl {
                 (api.record_get_string)(rec.raw(), 1, buf.as_mut_ptr(), &mut cch)
             };
             if s_rc == ERROR_MORE_DATA {
+                // MsiRecordGetStringW 在 ERROR_MORE_DATA 时返回的 cch 不含结尾 NUL，需 +1 扩容
                 let needed = (cch as usize).saturating_add(1);
                 if needed <= 4096 {
                     buf.resize(needed, 0);
@@ -258,7 +302,8 @@ mod win_impl {
             if s_rc == ERROR_SUCCESS && cch > 0 {
                 let len = (cch as usize).min(buf.len());
                 if let Some(slice) = buf.get(..len) {
-                    let s = String::from_utf16_lossy(slice);
+                    let clean: Vec<u16> = slice.iter().copied().take_while(|&u| u != 0).collect();
+                    let s = String::from_utf16_lossy(&clean);
                     if !s.is_empty() {
                         props.push(s);
                     }
@@ -266,11 +311,6 @@ mod win_impl {
             }
         }
 
-        if let Some(vc) = api.view_close {
-            unsafe {
-                let _ = vc(view.raw());
-            }
-        }
         Some(props)
     }
 }

@@ -50,9 +50,19 @@ pub(super) fn create_stage_dir(install_dir: &str) -> Result<PathBuf, String> {
     Ok(fallback)
 }
 
-/// 清理单个套壳暂存目录，并在父级 `.panda-stage` / `panda-installer-stage` 为空时顺手删除
+/// 清理单个套壳暂存目录（带杀软/子进程刚退出瞬间短锁重试），并在父级 `.panda-stage` / `panda-installer-stage` 为空时顺手删除
 pub(super) fn cleanup_stage_dir(stage_dir: &Path) {
-    let _ = fs::remove_dir_all(stage_dir);
+    for attempt in 0..5 {
+        if !stage_dir.exists() {
+            break;
+        }
+        if fs::remove_dir_all(stage_dir).is_ok() || !stage_dir.exists() {
+            break;
+        }
+        if attempt < 4 {
+            std::thread::sleep(std::time::Duration::from_millis(120));
+        }
+    }
     if let Some(parent) = stage_dir.parent() {
         let is_stage_root = parent
             .file_name()
@@ -179,7 +189,7 @@ pub(super) fn decode_zip_entry_path(name_raw: &[u8], is_utf8: bool) -> Option<Pa
 
 /// 商用级防覆盖准备：若目标目录已存在且非空，先原子重命名为 `.bak_时间戳` 备份目录；
 /// 若目录正被进程占用无法重命名，则直接拒绝覆盖以保护用户原有数据。
-pub(crate) fn prepare_safe_zip_target(target_dir: &Path) -> Result<Option<PathBuf>, String> {
+pub(super) fn prepare_safe_zip_target(target_dir: &Path) -> Result<Option<PathBuf>, String> {
     let mut backup_dir: Option<PathBuf> = None;
     if target_dir.exists() {
         let non_empty = fs::read_dir(target_dir)
@@ -224,7 +234,7 @@ pub(crate) fn prepare_safe_zip_target(target_dir: &Path) -> Result<Option<PathBu
 }
 
 /// 若解压失败/取消，删除残缺新目录并将备份目录完整回滚恢复原位
-pub(crate) fn rollback_zip_target(target_dir: &Path, backup_dir: Option<&Path>) {
+pub(super) fn rollback_zip_target(target_dir: &Path, backup_dir: Option<&Path>) {
     let _ = fs::remove_dir_all(target_dir);
     if let Some(bak) = backup_dir {
         if bak.exists() {

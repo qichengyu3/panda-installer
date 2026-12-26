@@ -27,7 +27,7 @@
 | 🧠 **同盘暂存与去版本号目录** | 套壳 ZIP 优先在目标盘 `.panda-stage` 同盘暂存不爆 C 盘；ZIP/EXE/MSI 统一采用去版本号干净目录名（兼容识别老用户旧版带版本号目录）；绿色包覆盖前原子备份 `.bak_时间戳` | 无需拆包保持 `packages/` 整洁；升级不残留多份旧版目录；失败/取消自动 100% 回滚 |
 | 🖥️ **Win10 / 11 深度兼容** | DirectX 12（`wgpu`）+ 系统内置 DX12 WARP 软渲染 + OpenGL（`Glow`）三级自动降级；`PerMonitorV2` 4K/2K/1K 异 DPI 防抖自适应 + 记忆窗口物理位置 | 刚装完未装独显/核显驱动的新系统也能秒开，跨屏拖放不漂移不掉帧 |
 | 📊 **空间预警与排查报告** | 实时显示目标盘剩余空间与不足红标预警；重启生效码（3010/1641）单列、非阻断装后核验提醒、UAC 跨账号温和提示；自动输出 `reports\install-report-*.txt` | 提前规避磁盘爆满与无权限报错，故障一键打开报告秒定位 |
-| 🛡️ **企业级安全加固** | `.panda-main.txt` 与 CP936 解码后双重路径穿越拦截、ZIP 软链与解压炸弹双限、PowerShell UTF-16LE `-EncodedCommand` 防注入、绝对路径防 PATH/DLL 劫持、盘符根自动归一化 | 通过严格 `clippy -D warnings`（禁用 `unwrap`/`expect`/`panic`）0 警告与 38 项单测 |
+| 🛡️ **企业级安全加固** | `.panda-main.txt` 与 CP936 解码后双重路径穿越拦截、ZIP 软链与解压炸弹双限、PowerShell UTF-16LE `-EncodedCommand` 防注入、绝对路径防 PATH/DLL 劫持、盘符根自动归一化 | 通过严格 `clippy -D warnings`（禁用 `unwrap`/`expect`/`panic`）0 警告与 40 项单测 |
 
 ---
 

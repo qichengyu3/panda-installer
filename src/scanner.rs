@@ -726,10 +726,20 @@ mod win32_native {
                         std::ptr::null_mut(),
                     )
                 };
+                if res == 234 {
+                    idx += 1;
+                    continue;
+                }
                 if res != 0 {
                     break;
                 }
                 idx += 1;
+                if (name_len as usize) >= sub_buf.len() {
+                    continue;
+                }
+                if let Some(slot) = sub_buf.get_mut(name_len as usize) {
+                    *slot = 0;
+                }
 
                 let mut child: *mut c_void = std::ptr::null_mut();
                 if unsafe { RegOpenKeyExW(hkey, sub_buf.as_ptr(), 0, KEY_READ, &mut child) } == 0 {
@@ -790,11 +800,19 @@ mod win32_native {
                         std::ptr::null_mut(),
                     )
                 };
+                if res == 234 {
+                    idx += 1;
+                    continue;
+                }
                 if res != 0 {
                     break;
                 }
                 idx += 1;
-                let raw = String::from_utf16_lossy(&sub_buf[..name_len as usize]).to_lowercase();
+                let clamped = (name_len as usize).min(sub_buf.len());
+                let Some(name_slice) = sub_buf.get(..clamped) else {
+                    continue;
+                };
+                let raw = String::from_utf16_lossy(name_slice).to_lowercase();
                 if let Some(stem) = raw.strip_suffix(".exe") {
                     if stem.len() >= 3 {
                         out.insert(stem.to_string());
@@ -802,6 +820,22 @@ mod win32_native {
                 }
             }
             unsafe { RegCloseKey(hkey) };
+        }
+    }
+
+    /// 校验 `VerQueryValueW` 返回的内部指针严格落在 `buf` 范围内且有足够剩余字节，杜绝越界与未对齐引用 UB
+    fn ptr_offset_within_buf(buf: &[u8], ptr: *const c_void, needed_bytes: usize) -> Option<usize> {
+        if ptr.is_null() || needed_bytes == 0 {
+            return None;
+        }
+        let base = buf.as_ptr() as usize;
+        let addr = ptr as usize;
+        let offset = addr.checked_sub(base)?;
+        let end = offset.checked_add(needed_bytes)?;
+        if end <= buf.len() {
+            Some(offset)
+        } else {
+            None
         }
     }
 
@@ -814,8 +848,16 @@ mod win32_native {
             && !ptr.is_null()
             && len > 1
         {
-            let slice = unsafe { std::slice::from_raw_parts(ptr as *const u16, len as usize) };
-            let trimmed: Vec<u16> = slice.iter().copied().take_while(|&c| c != 0).collect();
+            let byte_len = (len as usize).checked_mul(2)?;
+            let offset = ptr_offset_within_buf(buf, ptr, byte_len)?;
+            let raw_slice = buf.get(offset..offset + byte_len)?;
+            let trimmed: Vec<u16> = raw_slice
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
+                .take_while(|&c| c != 0)
+                .collect();
             let s = String::from_utf16_lossy(&trimmed).trim().to_string();
             if !s.is_empty() {
                 return Some(s);
@@ -848,8 +890,9 @@ mod win32_native {
             != 0
             && !ptr.is_null()
             && (len as usize) >= std::mem::size_of::<VsFixedFileInfo>()
+            && ptr_offset_within_buf(&buf, ptr, std::mem::size_of::<VsFixedFileInfo>()).is_some()
         {
-            let info = unsafe { &*(ptr as *const VsFixedFileInfo) };
+            let info = unsafe { std::ptr::read_unaligned(ptr as *const VsFixedFileInfo) };
             let prod_str = format!(
                 "{}.{}.{}.{}",
                 info.dw_product_version_ms >> 16,
@@ -884,8 +927,13 @@ mod win32_native {
             && !tptr.is_null()
             && tlen >= 4
         {
-            let pair = unsafe { std::slice::from_raw_parts(tptr as *const u16, 2) };
-            lang_cps.push(format!("{:04x}{:04x}", pair[0], pair[1]));
+            if let Some(off) = ptr_offset_within_buf(&buf, tptr, 4) {
+                if let Some(raw) = buf.get(off..off + 4) {
+                    let lang = u16::from_le_bytes([raw[0], raw[1]]);
+                    let cp = u16::from_le_bytes([raw[2], raw[3]]);
+                    lang_cps.push(format!("{:04x}{:04x}", lang, cp));
+                }
+            }
         }
         for fallback in ["080404b0", "040904b0", "040904e4"] {
             if !lang_cps.iter().any(|x| x.eq_ignore_ascii_case(fallback)) {

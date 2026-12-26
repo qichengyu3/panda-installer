@@ -19,6 +19,15 @@
 - **MSI 目录属性动态探测（方案 A，`src/runner/msi_probe.rs` / `src/runner/exe_msi.rs`）**：通过 `System32\msi.dll` 绝对路径动态加载并查询 MSI `Property` 表，按 `INSTALLDIR` → `INSTALLFOLDER` → `APPLICATIONFOLDER` → `APPDIR` → `INSTALLLOCATION` 优先级自动匹配目录属性；`DllGuard` 与 `MsiHandle` RAII 保证 100% `MsiCloseHandle` / `FreeLibrary` 释放，探测失败或未命中时安全回退不传目录参数。
 - **UAC 身份差异温和提醒（`src/model.rs` / `src/ui.rs` / `src/ui/main_view.rs`）**：启动时检测当前进程用户与交互桌面路径所有者是否跨账号不一致，存在差异时仅记录温和日志与非阻断提醒，不阻塞装机流程。
 
+### 3. 发布前企业级终审与收尾打磨
+- **Win32 FFI 与内存/句柄安全加固**：
+  - `src/scanner.rs`：`VerQueryValueW` 返回指针增加缓冲区边界校验并改用 `ptr::read_unaligned` / 小端字节重组消除潜在未对齐引用 UB；`RegEnumKeyExW` 遇 `ERROR_MORE_DATA (234)` 跳过超长子键不中断枚举，且对切片长度与 NUL 终止做显式钳位。
+  - `src/model.rs`：`SHGetKnownFolderPath` 与 `WTSQuerySessionInformationW` 改为 RAII 守卫释放（覆盖非零错误码但返回非空指针路径）；`EnumWindows` 回调增补 `lparam == 0` 判空防线。
+  - `src/runner/msi_probe.rs`：新增 `MsiViewGuard` RAII 确保 `MsiViewClose` 在所有返回路径上先于 `MsiCloseHandle` 执行；`msi.dll` 回退加载改为 `LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_SYSTEM32)` 杜绝当前目录 DLL 劫持；`MsiRecordGetStringW` 截断嵌入 NUL。
+- **按 `InstallerKind` 细分退出码解释（`src/runner/report.rs` / `src/runner/exe_msi.rs`）**：精准区分 NSIS（1/2）、Inno Setup（1/2/3/4/5/6/7/8）、MSI（1602/1603/1618/1619/1625/1638/3010/1641）与通用 EXE 退出码语义；Inno Setup 退出码 2 不再无意义重试，且重试前 3 秒冷却拆分为 100ms 步进即时响应「停止」与「跳过」。
+- **双盘空间预检与排查报告增强（`src/runner.rs` / `src/runner/report.rs`）**：新增 `%TEMP%` 跨盘空间预警（当 `%TEMP%` 与目标盘不同且剩余空间小于 `2×包体积 + 128 MB` 时写入明确预警日志），并在排查报告头附带 `%TEMP%` 盘安装前后剩余空间；套壳 ZIP 阶段 2 同步纳入空间预检。
+- **暂存清理重试与 UI 轮询加固（`src/runner/zip_engine.rs` / `src/runner.rs` / `src/ui.rs`）**：`cleanup_stage_dir` 增加 5 次×120ms 防锁重试与批次末尾空 `.panda-stage` 清扫；移除 `src/runner.rs` 无用 `#[allow(unused_imports)]`；`pkg_scan_rx` / `desktop_scan_rx` 补全 `TryRecvError::Disconnected` 恢复保护；手选盘符根目录自动经 `normalize_drive_root_dir` 归一化。
+
 ---
 
 ## v1.0.2（Batch 1A 稳定性、引擎识别与容错加固）

@@ -230,6 +230,18 @@ pub fn normalize_drive_root_dir(raw: &str) -> (String, bool) {
     (trimmed.to_string(), false)
 }
 
+/// 提取 Windows 路径的大写盘符字母（兼容普通路径 `D:\...` 与扩展前缀 `\\?\D:\...`）
+pub fn extract_drive_letter(path: &std::path::Path) -> Option<char> {
+    let raw = path.to_string_lossy();
+    let s = raw.trim().strip_prefix(r"\\?\").unwrap_or(raw.trim());
+    let bytes = s.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        Some((bytes[0] as char).to_ascii_uppercase())
+    } else {
+        None
+    }
+}
+
 /// 校验安装目录是否在本机存在且真正可写；若为纯盘符根自动补 `\Software`，若指向只读盘/无权限盘/不存在盘，自动回退到首个可写固定盘
 pub fn ensure_valid_install_dir(raw: &str) -> (String, bool) {
     let trimmed = raw.trim();
@@ -585,8 +597,21 @@ pub mod win_pos {
 
     /// 通过 Win32 SHGetKnownFolderPath 精准读取已知目录（自动兼容 OneDrive 重定向桌面/自定义下载目录）
     fn query_known_folder(guid: &Guid) -> Option<PathBuf> {
+        struct CoTaskMemGuard(*mut u16);
+        impl Drop for CoTaskMemGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    unsafe {
+                        CoTaskMemFree(self.0 as *mut c_void);
+                    }
+                    self.0 = std::ptr::null_mut();
+                }
+            }
+        }
+
         let mut raw_ptr: *mut u16 = std::ptr::null_mut();
         let hr = unsafe { SHGetKnownFolderPath(guid, 0, std::ptr::null_mut(), &mut raw_ptr) };
+        let _guard = CoTaskMemGuard(raw_ptr);
         if hr != 0 || raw_ptr.is_null() {
             return None;
         }
@@ -598,7 +623,6 @@ pub mod win_pos {
             }
             let slice = std::slice::from_raw_parts(raw_ptr, len);
             let path = PathBuf::from(String::from_utf16_lossy(slice));
-            CoTaskMemFree(raw_ptr as *mut c_void);
             if path.exists() {
                 Some(path)
             } else {
@@ -641,6 +665,9 @@ pub mod win_pos {
             found: *mut c_void,
         }
         unsafe extern "system" fn enum_proc(hwnd: *mut c_void, lparam: isize) -> i32 {
+            if lparam == 0 {
+                return 0;
+            }
             let st = &mut *(lparam as *mut SearchState);
             let mut win_pid = 0u32;
             GetWindowThreadProcessId(hwnd, &mut win_pid);
@@ -863,6 +890,21 @@ pub mod win_pos {
         let query_fn: WtsQuerySessionInformationWFn = unsafe { std::mem::transmute(p_query) };
         let free_fn: WtsFreeMemoryFn = unsafe { std::mem::transmute(p_free) };
 
+        struct WtsMemGuard {
+            ptr: *mut u16,
+            free_fn: WtsFreeMemoryFn,
+        }
+        impl Drop for WtsMemGuard {
+            fn drop(&mut self) {
+                if !self.ptr.is_null() {
+                    unsafe {
+                        (self.free_fn)(self.ptr as *mut c_void);
+                    }
+                    self.ptr = std::ptr::null_mut();
+                }
+            }
+        }
+
         let mut buf_ptr: *mut u16 = std::ptr::null_mut();
         let mut bytes_returned: u32 = 0;
         let ok = unsafe {
@@ -874,6 +916,10 @@ pub mod win_pos {
                 &mut bytes_returned,
             ) != 0
         };
+        let _mem_guard = WtsMemGuard {
+            ptr: buf_ptr,
+            free_fn,
+        };
         if !ok || buf_ptr.is_null() {
             return None;
         }
@@ -884,9 +930,7 @@ pub mod win_pos {
                 len += 1;
             }
             let slice = std::slice::from_raw_parts(buf_ptr, len);
-            let name = String::from_utf16_lossy(slice);
-            free_fn(buf_ptr as *mut c_void);
-            name
+            String::from_utf16_lossy(slice)
         };
         if result.trim().is_empty() {
             None
@@ -1174,6 +1218,9 @@ mod tests {
         assert_eq!(normalize_drive_root_dir("D:\\"), ("D:\\Software".to_string(), true));
         assert_eq!(normalize_drive_root_dir("e:"), ("E:\\Software".to_string(), true));
         assert_eq!(normalize_drive_root_dir("D:\\Software"), ("D:\\Software".to_string(), false));
+        assert_eq!(extract_drive_letter(std::path::Path::new(r"d:\Software")), Some('D'));
+        assert_eq!(extract_drive_letter(std::path::Path::new(r"\\?\c:\Temp")), Some('C'));
+        assert_eq!(extract_drive_letter(std::path::Path::new("relative/path")), None);
 
         // 2.1 不得误匹配 2.10 或 12.1
         assert!(!stem_contains_version("MyApp-v2.10", "2.1"));

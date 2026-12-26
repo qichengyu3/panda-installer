@@ -22,10 +22,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
-use zip_engine::{cleanup_stage_dir, install_zip};
-
-#[allow(unused_imports)]
-pub(crate) use zip_engine::{prepare_safe_zip_target, rollback_zip_target};
+use zip_engine::{cleanup_stage_dir, install_zip, PANDA_STAGE_DIR_NAME};
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -148,7 +145,12 @@ pub fn start_install_queue(
         #[cfg(not(target_os = "windows"))]
         let free_before: Option<(u64, u64)> = None;
 
-        let space_note = free_before
+        #[cfg(target_os = "windows")]
+        let temp_free_before = query_distinct_temp_drive_space(&target_root);
+        #[cfg(not(target_os = "windows"))]
+        let temp_free_before: Option<(char, u64, u64)> = None;
+
+        let mut space_note = free_before
             .map(|(avail, total)| {
                 format!(
                     "（目标盘剩余 {} / 总计 {}）",
@@ -157,6 +159,14 @@ pub fn start_install_queue(
                 )
             })
             .unwrap_or_default();
+        if let Some((temp_drv, avail, total)) = temp_free_before {
+            space_note.push_str(&format!(
+                "（系统临时盘 %TEMP% {}:\\ 剩余 {} / 总计 {}）",
+                temp_drv,
+                crate::model::format_bytes_human(avail),
+                crate::model::format_bytes_human(total)
+            ));
+        }
 
         // 拆分为 ZIP 并发队列 与 EXE/MSI 串行队列
         let mut zip_items = VecDeque::new();
@@ -216,6 +226,8 @@ pub fn start_install_queue(
                 actual_zip_workers,
                 free_before,
                 free_before,
+                temp_free_before,
+                temp_free_before,
             );
             return;
         }
@@ -371,6 +383,13 @@ pub fn start_install_queue(
                 #[cfg(not(target_os = "windows"))]
                 let pre_space_err: Option<String> = None;
 
+                #[cfg(target_os = "windows")]
+                if pre_space_err.is_none() {
+                    if let Some(temp_warn) = check_temp_space_warning_for_item(&item, &target_root) {
+                        log_shared(&tx, &log_path, &shared, temp_warn);
+                    }
+                }
+
                 let outcome = if let Some(space_err) = pre_space_err {
                     InstallOutcome::failed_msg(space_err)
                 } else if item.kind == InstallerKind::Msi {
@@ -453,7 +472,26 @@ pub fn start_install_queue(
                     run_item.kind.label()
                 ),
             );
-            let outcome = if run_item.kind == InstallerKind::Msi {
+            #[cfg(target_os = "windows")]
+            let pre_space_err = if apply_install_dir {
+                check_disk_space_for_item(&run_item, &target_root)
+            } else {
+                None
+            };
+            #[cfg(not(target_os = "windows"))]
+            let pre_space_err: Option<String> = None;
+
+            #[cfg(target_os = "windows")]
+            if pre_space_err.is_none() {
+                if let Some(temp_warn) = check_temp_space_warning_for_item(&run_item, &target_root)
+                {
+                    log_shared(&tx, &log_path, &shared, temp_warn);
+                }
+            }
+
+            let outcome = if let Some(space_err) = pre_space_err {
+                InstallOutcome::failed_msg(space_err)
+            } else if run_item.kind == InstallerKind::Msi {
                 attach_post_install_warning(
                     install_msi(
                         &run_item,
@@ -497,6 +535,14 @@ pub fn start_install_queue(
             record_outcome(&tx, &log_path, &shared, orig, outcome);
         }
 
+        // 兜底清扫目标目录下的空 .panda-stage 根目录（fs::remove_dir 仅在为空时成功，并发安全）
+        if !install_dir.trim().is_empty() {
+            let stage_root = target_root.join(PANDA_STAGE_DIR_NAME);
+            if stage_root.is_dir() {
+                let _ = fs::remove_dir(&stage_root);
+            }
+        }
+
         // 批量创建全部 ZIP 桌面快捷方式（每批 20 个，避免命令行过长）
         if create_shortcut_for_zip {
             let shortcuts: Vec<(String, PathBuf)> = shared
@@ -532,6 +578,11 @@ pub fn start_install_queue(
         #[cfg(not(target_os = "windows"))]
         let free_after: Option<(u64, u64)> = None;
 
+        #[cfg(target_os = "windows")]
+        let temp_free_after = query_distinct_temp_drive_space(&target_root);
+        #[cfg(not(target_os = "windows"))]
+        let temp_free_after: Option<(char, u64, u64)> = None;
+
         finish_and_report(
             &tx,
             &log_path,
@@ -542,6 +593,8 @@ pub fn start_install_queue(
             actual_zip_workers,
             free_before,
             free_after,
+            temp_free_before,
+            temp_free_after,
         );
     });
 
@@ -814,6 +867,8 @@ fn finish_and_report(
     zip_workers: usize,
     free_before: Option<(u64, u64)>,
     free_after: Option<(u64, u64)>,
+    temp_free_before: Option<(char, u64, u64)>,
+    temp_free_after: Option<(char, u64, u64)>,
 ) {
     let elapsed_secs = started_instant.elapsed().as_secs_f64();
     let (success, failed, skipped) = shared
@@ -852,6 +907,8 @@ fn finish_and_report(
         zip_workers,
         free_before,
         free_after,
+        temp_free_before,
+        temp_free_after,
         success,
         failed,
         skipped,
@@ -898,6 +955,62 @@ fn check_disk_space_for_item(item: &AppItem, target_root: &Path) -> Option<Strin
     }
 }
 
+/// 纯逻辑评估系统临时盘 `%TEMP%` 空间预警：仅当 `%TEMP%` 与安装目标盘位于不同盘符且剩余空间小于 `2×包体积 + 128 MB` 时返回预警文案
+fn evaluate_temp_drive_warning(
+    item_name: &str,
+    package_size_bytes: u64,
+    target_root: &Path,
+    temp_dir: &Path,
+    temp_avail_bytes: u64,
+) -> Option<String> {
+    let target_drive = crate::model::extract_drive_letter(target_root)?;
+    let temp_drive = crate::model::extract_drive_letter(temp_dir)?;
+    if target_drive == temp_drive {
+        return None;
+    }
+    let min_temp_needed = package_size_bytes
+        .saturating_mul(2)
+        .saturating_add(128 * 1024 * 1024);
+    if temp_avail_bytes < min_temp_needed {
+        Some(format!(
+            "⚠ 系统临时盘 (%TEMP% {}:\\) 空间预警：当前仅剩 {}，安装 [{}] 运行时向 %TEMP% 解包预计需要 {}，若安装中止（如退出码 2/1603）请先清理 {} 盘空间",
+            temp_drive,
+            crate::model::format_bytes_human(temp_avail_bytes),
+            item_name,
+            crate::model::format_bytes_human(min_temp_needed),
+            temp_drive
+        ))
+    } else {
+        None
+    }
+}
+
+/// 当 `%TEMP%` 所在盘与目标安装盘不同时，查询 `%TEMP%` 盘符与剩余/总空间
+#[cfg(target_os = "windows")]
+fn query_distinct_temp_drive_space(target_root: &Path) -> Option<(char, u64, u64)> {
+    let temp_dir = std::env::temp_dir();
+    let target_drive = crate::model::extract_drive_letter(target_root)?;
+    let temp_drive = crate::model::extract_drive_letter(&temp_dir)?;
+    if target_drive == temp_drive {
+        return None;
+    }
+    let (avail, total) = crate::model::win_pos::disk_space_for_path(&temp_dir)?;
+    Some((temp_drive, avail, total))
+}
+
+#[cfg(target_os = "windows")]
+fn check_temp_space_warning_for_item(item: &AppItem, target_root: &Path) -> Option<String> {
+    let temp_dir = std::env::temp_dir();
+    let (temp_avail, _) = crate::model::win_pos::disk_space_for_path(&temp_dir)?;
+    evaluate_temp_drive_warning(
+        &item.name,
+        item.size_bytes,
+        target_root,
+        &temp_dir,
+        temp_avail,
+    )
+}
+
 fn log_shared(
     tx: &Sender<WorkerEvent>,
     log_path: &Path,
@@ -920,7 +1033,8 @@ fn log_shared(
 mod tests {
     use super::exe_msi::{build_elevated_arg_line, compute_exe_dir_args, split_args};
     use super::zip_engine::{
-        archive_looks_like_wrapped_installer, looks_like_installer_name, resolve_safe_marker_exe,
+        archive_looks_like_wrapped_installer, looks_like_installer_name, prepare_safe_zip_target,
+        resolve_safe_marker_exe, rollback_zip_target,
     };
     use super::*;
     use std::fs::File;
@@ -1015,10 +1129,39 @@ mod tests {
     }
 
     #[test]
-    fn test_explain_exit_code_typo_fixed_and_structured_outcome() {
-        let msg2 = explain_exit_code(2);
-        assert!(msg2.contains("安装脚本"), "错别字应已修正为“安装脚本”");
-        assert!(!msg2.contains("安装脑本"));
+    fn test_explain_exit_code_by_installer_kind_and_structured_outcome() {
+        // NSIS 退出码语义（1=用户取消，2=脚本中止且不含错别字）
+        let nsis1 = explain_exit_code(&InstallerKind::Nsis, 1);
+        let nsis2 = explain_exit_code(&InstallerKind::Nsis, 2);
+        assert!(nsis1.contains("NSIS") && nsis1.contains("取消"));
+        assert!(nsis2.contains("NSIS") && nsis2.contains("安装脚本"));
+        assert!(!nsis2.contains("安装脑本"));
+
+        // Inno Setup 退出码语义（1/2/3/4/5 与 NSIS 严格区分）
+        let inno1 = explain_exit_code(&InstallerKind::InnoSetup, 1);
+        let inno2 = explain_exit_code(&InstallerKind::InnoSetup, 2);
+        let inno3 = explain_exit_code(&InstallerKind::InnoSetup, 3);
+        let inno4 = explain_exit_code(&InstallerKind::InnoSetup, 4);
+        let inno5 = explain_exit_code(&InstallerKind::InnoSetup, 5);
+        assert!(inno1.contains("Inno Setup") && inno1.contains("初始化"));
+        assert!(inno2.contains("Inno Setup") && inno2.contains("取消") && !inno2.contains("NSIS"));
+        assert!(inno3.contains("准备"));
+        assert!(inno4.contains("写入"));
+        assert!(inno5.contains("中止"));
+
+        // MSI 专属退出码语义（1602/1603/1618/1619/1625/1638/3010/1641）
+        assert!(explain_exit_code(&InstallerKind::Msi, 1602).contains("MSI"));
+        assert!(explain_exit_code(&InstallerKind::Msi, 1603).contains("1603"));
+        assert!(explain_exit_code(&InstallerKind::Msi, 1618).contains("1618"));
+        assert!(explain_exit_code(&InstallerKind::Msi, 1619).contains("1619"));
+        assert!(explain_exit_code(&InstallerKind::Msi, 1625).contains("1625"));
+        assert!(explain_exit_code(&InstallerKind::Msi, 1638).contains("1638"));
+        assert!(explain_exit_code(&InstallerKind::Msi, 3010).contains("重启"));
+        assert!(explain_exit_code(&InstallerKind::Msi, 1641).contains("重启"));
+
+        // 通用 EXE 不得混淆为 NSIS/Inno
+        let gen2 = explain_exit_code(&InstallerKind::ExeGeneric, 2);
+        assert!(!gen2.contains("NSIS") && !gen2.contains("Inno Setup"));
 
         assert!(matches!(
             InstallOutcome::failed_code(5, "拒绝访问"),
@@ -1034,6 +1177,43 @@ mod tests {
                 warning: None
             }
         ));
+    }
+
+    #[test]
+    fn test_evaluate_temp_drive_warning_dual_drive_logic() {
+        let pkg_100mb = 100 * 1024 * 1024;
+        // 同盘（C:\Software 与 C:\Temp）不重复预警
+        assert!(evaluate_temp_drive_warning(
+            "BigApp",
+            pkg_100mb,
+            Path::new(r"C:\Software"),
+            Path::new(r"C:\Users\Test\AppData\Local\Temp"),
+            50 * 1024 * 1024,
+        )
+        .is_none());
+
+        // 不同盘（D:\Software 与 C:\Temp）且 C 盘充足（>= 2*100MB + 128MB = 328MB）不预警
+        assert!(evaluate_temp_drive_warning(
+            "BigApp",
+            pkg_100mb,
+            Path::new(r"D:\Software"),
+            Path::new(r"C:\Users\Test\AppData\Local\Temp"),
+            512 * 1024 * 1024,
+        )
+        .is_none());
+
+        // 不同盘且 C 盘剩余 200MB < 328MB -> 必须触发明确预警
+        let warn = evaluate_temp_drive_warning(
+            "BigApp",
+            pkg_100mb,
+            Path::new(r"D:\Software"),
+            Path::new(r"C:\Users\Test\AppData\Local\Temp"),
+            200 * 1024 * 1024,
+        )
+        .expect("跨盘且 %TEMP% 空间不足时必须触发预警");
+        assert!(warn.contains("%TEMP%"));
+        assert!(warn.contains("C:\\"));
+        assert!(warn.contains("BigApp"));
     }
 
     #[test]
@@ -1066,8 +1246,10 @@ mod tests {
             12.3,
             r"D:\Software",
             2,
-            None,
-            None,
+            Some((10 * 1024 * 1024 * 1024, 50 * 1024 * 1024 * 1024)),
+            Some((9 * 1024 * 1024 * 1024, 50 * 1024 * 1024 * 1024)),
+            Some(('C', 2 * 1024 * 1024 * 1024, 60 * 1024 * 1024 * 1024)),
+            Some(('C', 1900 * 1024 * 1024, 60 * 1024 * 1024 * 1024)),
             2,
             0,
             0,
@@ -1082,6 +1264,8 @@ mod tests {
         assert!(content.contains("DriverPkg"));
         assert!(content.contains("安装后核验提醒（未判定失败）"));
         assert!(content.contains("SilentTool"));
+        assert!(content.contains("系统临时盘(%TEMP% C:\\)安装前空间"));
+        assert!(content.contains("系统临时盘(%TEMP% C:\\)安装后空间"));
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1650,5 +1834,107 @@ mod tests {
         }
         let status = child.wait().expect("等待子进程退出不应报错");
         assert!(!status.success(), "被 Job Object 终止的等待子进程不应以 0 退出");
+    }
+
+    #[test]
+    fn test_stop_and_skip_cleans_stage_dir_and_marks_all_items() {
+        use zip::write::SimpleFileOptions;
+
+        let root = std::env::temp_dir().join("panda-stop-skip-stage-cleanup-test");
+        let _ = fs::remove_dir_all(&root);
+        let pkg_dir = root.join("packages");
+        let dst_dir = root.join("Software");
+        fs::create_dir_all(&pkg_dir).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+
+        // 构造一个套壳 ZIP（仅含 Setup.exe）与一个常规 EXE
+        let wrapped_zip = pkg_dir.join("WrappedApp.zip");
+        {
+            let f = File::create(&wrapped_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            zw.start_file("WrappedApp-Setup-1.0.exe", SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(b"MZ_DUMMY").unwrap();
+            zw.finish().unwrap();
+        }
+        let make_item = |rel: &str, path: PathBuf, name: &str, kind: InstallerKind| AppItem {
+            rel_path: rel.to_string(),
+            full_path: path,
+            name: name.to_string(),
+            version: None,
+            category: "默认".to_string(),
+            kind,
+            size_bytes: 128,
+            silent_args: String::new(),
+            installed_locally: false,
+            installed_version: None,
+            installed_source: None,
+            install_relation: crate::model::InstallRelation::NotInstalled,
+            selected: true,
+            status: InstallStatus::Pending,
+        };
+
+        let items = vec![
+            make_item(
+                "WrappedApp.zip",
+                wrapped_zip,
+                "WrappedApp",
+                InstallerKind::ZipPortable,
+            ),
+            make_item(
+                "SecondApp.exe",
+                pkg_dir.join("SecondApp.exe"),
+                "SecondApp",
+                InstallerKind::Nsis,
+            ),
+        ];
+
+        let handle = start_install_queue(
+            items,
+            dst_dir.display().to_string(),
+            true,
+            false,
+            1,
+            root.join("stop_skip.log"),
+        );
+        // 立即标记单行跳过 WrappedApp 并停止队列，验证全部项均正确回写终态且 .panda-stage 零残留
+        if let Ok(mut set) = handle.skip_targets.lock() {
+            set.insert("WrappedApp.zip".to_string());
+        }
+        handle.stop_all.store(true, Ordering::SeqCst);
+
+        let mut terminal_rel_paths = HashSet::new();
+        let mut finished = None;
+        for ev in handle.rx {
+            match ev {
+                WorkerEvent::ItemStatus { rel_path, status } => {
+                    if matches!(
+                        status,
+                        InstallStatus::Skipped | InstallStatus::Failed(_) | InstallStatus::Success
+                    ) {
+                        terminal_rel_paths.insert(rel_path);
+                    }
+                }
+                WorkerEvent::Finished {
+                    success,
+                    failed,
+                    skipped,
+                    ..
+                } => {
+                    finished = Some((success, failed, skipped));
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        assert_eq!(finished, Some((0, 0, 2)), "停止/跳过后 2 项均应计入跳过");
+        assert!(terminal_rel_paths.contains("WrappedApp.zip"));
+        assert!(terminal_rel_paths.contains("SecondApp.exe"));
+        assert!(
+            !dst_dir.join(PANDA_STAGE_DIR_NAME).exists(),
+            ".panda-stage 临时目录必须 100% 清理不留垃圾"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }

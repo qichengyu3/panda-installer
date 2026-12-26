@@ -1,3 +1,4 @@
+use crate::model::InstallerKind;
 use chrono::Local;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -15,23 +16,79 @@ pub(super) fn explain_io_error(e: &std::io::Error) -> String {
     }
 }
 
-pub(super) fn explain_exit_code(code: i32) -> String {
-    match code {
-        1 => "安装程序异常退出 (退出码 1)，可能是静默参数不兼容或目标路径不可写".to_string(),
-        2 => "安装程序脚本中止 (退出码 2)：NSIS 类安装器常见原因为目标盘空间吃紧、文件写入被占用/拦截、同名软件正在运行，或目录名不被安装脚本接受".to_string(),
-        5 => "权限不足或目标目录不可写 (退出码 5)".to_string(),
-        112 => "目标磁盘空间不足 (退出码 112)".to_string(),
-        1223 => "用户取消了 UAC 提权或安装操作 (退出码 1223)".to_string(),
-        1602 => "用户主动取消了 MSI 安装 (退出码 1602)".to_string(),
-        1603 => "MSI 安装严重错误 (退出码 1603)：常见原因包括磁盘空间不足、目标目录不可写或旧版本冲突".to_string(),
-        1618 => "系统后台有其他安装程序正在运行 (退出码 1618)，请稍后重试".to_string(),
-        1619 => "安装包无法打开或已损坏 (退出码 1619)".to_string(),
-        1625 => "系统策略禁止安装此包 (退出码 1625)".to_string(),
-        1638 => "本机已安装该软件的另一版本，请先卸载旧版 (退出码 1638)".to_string(),
-        _ => format!(
-            "安装程序返回非零退出码 {}（可清空静默参数改为手动界面安装排查）",
-            code
-        ),
+pub(super) fn explain_exit_code(kind: &InstallerKind, code: i32) -> String {
+    match kind {
+        InstallerKind::Nsis => match code {
+            1 => "NSIS 安装被用户取消 (退出码 1)".to_string(),
+            2 => "NSIS 安装脚本中止 (退出码 2)：常见原因为目标盘或系统 %TEMP% 空间吃紧、文件写入被占用/安全软件拦截、同名软件正在运行，或目标目录不被安装脚本接受".to_string(),
+            5 => "权限不足或目标目录不可写 (退出码 5)".to_string(),
+            112 => "目标磁盘或系统临时盘空间不足 (退出码 112)".to_string(),
+            1223 => "用户取消了 UAC 提权或安装操作 (退出码 1223)".to_string(),
+            3010 => "安装已完成，需要重启系统后生效 (退出码 3010)".to_string(),
+            1641 => "安装已完成并已触发系统重启 (退出码 1641)".to_string(),
+            _ => format!(
+                "NSIS 安装程序返回非零退出码 {}（可清空静默参数改为手动界面安装排查）",
+                code
+            ),
+        },
+        InstallerKind::InnoSetup => match code {
+            1 => "Inno Setup 初始化失败 (退出码 1)：可能是静默参数不兼容、系统环境受限或临时目录 %TEMP% 不可写".to_string(),
+            2 => "Inno Setup 安装被用户取消或提前退出 (退出码 2)".to_string(),
+            3 => "Inno Setup 进入安装阶段前的准备过程发生严重错误 (退出码 3)".to_string(),
+            4 => "Inno Setup 安装写入阶段发生严重错误 (退出码 4)：常见原因为目标盘或 %TEMP% 空间不足、目标目录不可写或安装包损坏".to_string(),
+            5 => "Inno Setup 安装过程中被中止或取消 (退出码 5)：常见原因为目标文件被占用、杀软拦截或安装向导被关闭".to_string(),
+            6 => "Inno Setup 安装进程被外部强制终止 (退出码 6)".to_string(),
+            7 => "Inno Setup 系统条件不满足安装前置要求 (退出码 7)".to_string(),
+            8 => "Inno Setup 需要重启系统后继续安装 (退出码 8)".to_string(),
+            112 => "目标磁盘或系统临时盘空间不足 (退出码 112)".to_string(),
+            1223 => "用户取消了 UAC 提权或安装操作 (退出码 1223)".to_string(),
+            3010 => "安装已完成，需要重启系统后生效 (退出码 3010)".to_string(),
+            1641 => "安装已完成并已触发系统重启 (退出码 1641)".to_string(),
+            _ => format!(
+                "Inno Setup 安装程序返回非零退出码 {}（可清空静默参数改为手动界面安装排查）",
+                code
+            ),
+        },
+        InstallerKind::Msi => match code {
+            5 => "权限不足或目标目录不可写 (退出码 5)".to_string(),
+            112 => "目标磁盘或系统临时盘空间不足 (退出码 112)".to_string(),
+            1223 => "用户取消了 UAC 提权或安装操作 (退出码 1223)".to_string(),
+            1602 => "用户主动取消了 MSI 安装 (退出码 1602)".to_string(),
+            1603 => "MSI 安装严重错误 (退出码 1603)：常见原因包括磁盘空间不足、目标目录不可写、权限不足或旧版本冲突".to_string(),
+            1618 => "系统后台有其他 MSI 安装程序正在运行 (退出码 1618)，请稍后重试".to_string(),
+            1619 => "MSI 安装包无法打开或已损坏 (退出码 1619)".to_string(),
+            1625 => "系统策略禁止安装此 MSI 包 (退出码 1625)".to_string(),
+            1638 => "本机已安装该软件的另一版本，请先卸载旧版 (退出码 1638)".to_string(),
+            3010 => "MSI 安装已完成，需要重启系统后生效 (退出码 3010)".to_string(),
+            1641 => "MSI 安装已完成并已触发系统重启 (退出码 1641)".to_string(),
+            _ => format!(
+                "MSI 安装程序返回非零退出码 {}（可清空静默参数改为手动界面安装排查）",
+                code
+            ),
+        },
+        InstallerKind::InstallShield
+        | InstallerKind::Squirrel
+        | InstallerKind::WixBurn
+        | InstallerKind::ExeGeneric
+        | InstallerKind::ZipPortable => match code {
+            1 => "安装程序异常退出 (退出码 1)，可能是静默参数不兼容、目标路径不可写或运行条件不满足".to_string(),
+            2 => "安装程序异常中止或未找到所需文件 (退出码 2)，可检查安装包完整性或清空静默参数手动安装".to_string(),
+            5 => "权限不足或目标目录不可写 (退出码 5)".to_string(),
+            112 => "目标磁盘或系统临时盘空间不足 (退出码 112)".to_string(),
+            1223 => "用户取消了 UAC 提权或安装操作 (退出码 1223)".to_string(),
+            1602 => "用户主动取消了内嵌 MSI 安装 (退出码 1602)".to_string(),
+            1603 => "内嵌 MSI 安装严重错误 (退出码 1603)：常见原因包括磁盘空间不足、目标目录不可写或旧版本冲突".to_string(),
+            1618 => "系统后台有其他安装程序正在运行 (退出码 1618)，请稍后重试".to_string(),
+            1619 => "安装包无法打开或已损坏 (退出码 1619)".to_string(),
+            1625 => "系统策略禁止安装此包 (退出码 1625)".to_string(),
+            1638 => "本机已安装该软件的另一版本，请先卸载旧版 (退出码 1638)".to_string(),
+            3010 => "安装已完成，需要重启系统后生效 (退出码 3010)".to_string(),
+            1641 => "安装已完成并已触发系统重启 (退出码 1641)".to_string(),
+            _ => format!(
+                "安装程序返回非零退出码 {}（可清空静默参数改为手动界面安装排查）",
+                code
+            ),
+        },
     }
 }
 
@@ -44,6 +101,8 @@ pub(super) fn write_troubleshooting_report(
     zip_workers: usize,
     free_before: Option<(u64, u64)>,
     free_after: Option<(u64, u64)>,
+    temp_free_before: Option<(char, u64, u64)>,
+    temp_free_after: Option<(char, u64, u64)>,
     success: usize,
     failed: usize,
     skipped: usize,
@@ -96,6 +155,22 @@ pub(super) fn write_troubleshooting_report(
     if let Some((avail, total)) = free_after {
         out.push_str(&format!(
             "安装后磁盘空间: 剩余 {} / 总计 {}\r\n",
+            crate::model::format_bytes_human(avail),
+            crate::model::format_bytes_human(total)
+        ));
+    }
+    if let Some((drive, avail, total)) = temp_free_before {
+        out.push_str(&format!(
+            "系统临时盘(%TEMP% {}:\\)安装前空间: 剩余 {} / 总计 {}\r\n",
+            drive,
+            crate::model::format_bytes_human(avail),
+            crate::model::format_bytes_human(total)
+        ));
+    }
+    if let Some((drive, avail, total)) = temp_free_after {
+        out.push_str(&format!(
+            "系统临时盘(%TEMP% {}:\\)安装后空间: 剩余 {} / 总计 {}\r\n",
+            drive,
             crate::model::format_bytes_human(avail),
             crate::model::format_bytes_human(total)
         ));

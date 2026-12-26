@@ -468,11 +468,20 @@ impl InstallerApp {
             dlg = dlg.set_directory(start_dir);
         }
         if let Some(dir) = dlg.pick_folder() {
-            let new_dir = dir.display().to_string();
+            let raw_dir = dir.display().to_string();
+            let (new_dir, normalized) = crate::model::normalize_drive_root_dir(&raw_dir);
             self.install_dir = new_dir.clone();
             self.auto_save_config();
             self.refresh_disk_free(true);
-            self.toast_msg = Some(format!("安装目录已更改为 {}", new_dir));
+            if normalized {
+                self.push_log(format!(
+                    "提示：已自动将盘符根目录 {} 规范化为 {}，避免软件散落盘符根",
+                    raw_dir, new_dir
+                ));
+                self.toast_msg = Some(format!("已自动规范化安装目录为 {}", new_dir));
+            } else {
+                self.toast_msg = Some(format!("安装目录已更改为 {}", new_dir));
+            }
             self.trigger_packages_scan(false);
         }
     }
@@ -606,109 +615,132 @@ impl InstallerApp {
 
         let mut pkg_scan_done = false;
         if let Some(rx) = &self.pkg_scan_rx {
-            while let Ok((gen, ev)) = rx.try_recv() {
-                if gen != self.pkg_scan_gen {
-                    continue;
-                }
-                match ev {
-                    PackageScanEvent::Progress { frac, detail } => {
-                        if let Some(RescanModalState::Scanning {
-                            target_frac,
-                            detail: cur_detail,
-                            ..
-                        }) = &mut self.rescan_modal
-                        {
-                            *target_frac = target_frac.max(frac.clamp(0.0, 0.98));
-                            *cur_detail = detail;
+            loop {
+                match rx.try_recv() {
+                    Ok((gen, ev)) => {
+                        if gen != self.pkg_scan_gen {
+                            continue;
                         }
-                    }
-                    PackageScanEvent::Finished(list) => {
-                        let total = list.len();
-                        let installed = list.iter().filter(|i| i.installed_locally).count();
-                        let installable = total.saturating_sub(installed);
-                        let upgradable = list
-                            .iter()
-                            .filter(|i| matches!(i.install_relation, InstallRelation::CanUpgrade))
-                            .count();
-                        let downgrade_risk = list
-                            .iter()
-                            .filter(|i| {
-                                matches!(i.install_relation, InstallRelation::DowngradeRisk)
-                            })
-                            .count();
-                        let zip_cnt = list
-                            .iter()
-                            .filter(|i| matches!(i.kind, InstallerKind::ZipPortable))
-                            .count();
-                        let msi_cnt = list
-                            .iter()
-                            .filter(|i| matches!(i.kind, InstallerKind::Msi))
-                            .count();
-                        let exe_cnt = total.saturating_sub(zip_cnt + msi_cnt);
-
-                        if let Some(RescanModalState::Scanning {
-                            target_frac,
-                            detail,
-                            started_at,
-                            prev_snapshot,
-                            finished_pending,
-                            ..
-                        }) = &mut self.rescan_modal
-                        {
-                            let mut added = 0usize;
-                            let mut status_changed = 0usize;
-                            let mut new_keys: HashSet<&str> = HashSet::with_capacity(total);
-                            for it in &list {
-                                new_keys.insert(it.rel_path.as_str());
-                                match prev_snapshot.get(&it.rel_path) {
-                                    None => added += 1,
-                                    Some(&was_installed)
-                                        if was_installed != it.installed_locally =>
-                                    {
-                                        status_changed += 1;
-                                    }
-                                    _ => {}
+                        match ev {
+                            PackageScanEvent::Progress { frac, detail } => {
+                                if let Some(RescanModalState::Scanning {
+                                    target_frac,
+                                    detail: cur_detail,
+                                    ..
+                                }) = &mut self.rescan_modal
+                                {
+                                    *target_frac = target_frac.max(frac.clamp(0.0, 0.98));
+                                    *cur_detail = detail;
                                 }
                             }
-                            let removed = prev_snapshot
-                                .keys()
-                                .filter(|k| !new_keys.contains(k.as_str()))
-                                .count();
+                            PackageScanEvent::Finished(list) => {
+                                let total = list.len();
+                                let installed = list.iter().filter(|i| i.installed_locally).count();
+                                let installable = total.saturating_sub(installed);
+                                let upgradable = list
+                                    .iter()
+                                    .filter(|i| {
+                                        matches!(i.install_relation, InstallRelation::CanUpgrade)
+                                    })
+                                    .count();
+                                let downgrade_risk = list
+                                    .iter()
+                                    .filter(|i| {
+                                        matches!(i.install_relation, InstallRelation::DowngradeRisk)
+                                    })
+                                    .count();
+                                let zip_cnt = list
+                                    .iter()
+                                    .filter(|i| matches!(i.kind, InstallerKind::ZipPortable))
+                                    .count();
+                                let msi_cnt = list
+                                    .iter()
+                                    .filter(|i| matches!(i.kind, InstallerKind::Msi))
+                                    .count();
+                                let exe_cnt = total.saturating_sub(zip_cnt + msi_cnt);
 
-                            *target_frac = 1.0;
-                            *detail = "扫描完成，正在汇总结果...".to_string();
-                            *finished_pending = Some(RescanSummary {
-                                total,
-                                installable,
-                                installed,
-                                upgradable,
-                                downgrade_risk,
-                                exe_cnt,
-                                msi_cnt,
-                                zip_cnt,
-                                added,
-                                removed,
-                                status_changed,
-                                elapsed_ms: started_at.elapsed().as_millis(),
-                            });
-                        }
+                                if let Some(RescanModalState::Scanning {
+                                    target_frac,
+                                    detail,
+                                    started_at,
+                                    prev_snapshot,
+                                    finished_pending,
+                                    ..
+                                }) = &mut self.rescan_modal
+                                {
+                                    let mut added = 0usize;
+                                    let mut status_changed = 0usize;
+                                    let mut new_keys: HashSet<&str> =
+                                        HashSet::with_capacity(total);
+                                    for it in &list {
+                                        new_keys.insert(it.rel_path.as_str());
+                                        match prev_snapshot.get(&it.rel_path) {
+                                            None => added += 1,
+                                            Some(&was_installed)
+                                                if was_installed != it.installed_locally =>
+                                            {
+                                                status_changed += 1;
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                    let removed = prev_snapshot
+                                        .keys()
+                                        .filter(|k| !new_keys.contains(k.as_str()))
+                                        .count();
 
-                        self.items = list;
-                        self.selected_category = "全部".to_string();
-                        pkg_scan_done = true;
-                        new_logs.push(format!(
-                            "已加载目录: {}（共 {} 个：可安装 {} · 已安装 {}）",
-                            self.packages_dir.display(),
-                            total,
-                            installable,
-                            installed
-                        ));
-                        if self.toast_msg.as_deref() == Some("正在扫描软件包...") {
-                            self.toast_msg = Some(format!(
-                                "扫描完成：共 {} 个（可装 {} · 已装 {}）",
-                                total, installable, installed
-                            ));
+                                    *target_frac = 1.0;
+                                    *detail = "扫描完成，正在汇总结果...".to_string();
+                                    *finished_pending = Some(RescanSummary {
+                                        total,
+                                        installable,
+                                        installed,
+                                        upgradable,
+                                        downgrade_risk,
+                                        exe_cnt,
+                                        msi_cnt,
+                                        zip_cnt,
+                                        added,
+                                        removed,
+                                        status_changed,
+                                        elapsed_ms: started_at.elapsed().as_millis(),
+                                    });
+                                }
+
+                                self.items = list;
+                                self.selected_category = "全部".to_string();
+                                pkg_scan_done = true;
+                                new_logs.push(format!(
+                                    "已加载目录: {}（共 {} 个：可安装 {} · 已安装 {}）",
+                                    self.packages_dir.display(),
+                                    total,
+                                    installable,
+                                    installed
+                                ));
+                                if self.toast_msg.as_deref() == Some("正在扫描软件包...") {
+                                    self.toast_msg = Some(format!(
+                                        "扫描完成：共 {} 个（可装 {} · 已装 {}）",
+                                        total, installable, installed
+                                    ));
+                                }
+                            }
                         }
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        if !pkg_scan_done {
+                            if matches!(self.rescan_modal, Some(RescanModalState::Scanning { .. })) {
+                                self.rescan_modal = None;
+                            }
+                            new_logs.push(
+                                "[异常] 后台软件包扫描线程意外断开，已自动恢复界面状态"
+                                    .to_string(),
+                            );
+                            self.toast_msg =
+                                Some("后台软件包扫描异常中断，已恢复状态".to_string());
+                            pkg_scan_done = true;
+                        }
+                        break;
                     }
                 }
             }
@@ -719,32 +751,53 @@ impl InstallerApp {
 
         let mut desktop_scan_done = false;
         if let Some(rx) = &self.desktop_scan_rx {
-            while let Ok((gen, ev)) = rx.try_recv() {
-                if gen != self.desktop_scan_gen {
-                    continue;
-                }
-                match ev {
-                    DesktopScanEvent::Progress { frac, detail } => {
-                        self.desktop_scan_target_frac =
-                            self.desktop_scan_target_frac.max(frac.clamp(0.0, 1.0));
-                        self.desktop_scan_detail = detail;
+            loop {
+                match rx.try_recv() {
+                    Ok((gen, ev)) => {
+                        if gen != self.desktop_scan_gen {
+                            continue;
+                        }
+                        match ev {
+                            DesktopScanEvent::Progress { frac, detail } => {
+                                self.desktop_scan_target_frac =
+                                    self.desktop_scan_target_frac.max(frac.clamp(0.0, 1.0));
+                                self.desktop_scan_detail = detail;
+                            }
+                            DesktopScanEvent::Finished(list) => {
+                                let count = list.len();
+                                let inst_cnt =
+                                    list.iter().filter(|i| i.kind.is_direct_installer()).count();
+                                let lnk_cnt = count.saturating_sub(inst_cnt);
+                                self.desktop_items = list;
+                                self.desktop_scan_target_frac = 1.0;
+                                self.desktop_scan_display_frac = 1.0;
+                                self.desktop_scan_detail.clear();
+                                self.desktop_scan_started_at = None;
+                                self.toast_msg = Some(format!(
+                                    "发现 {} 原安装包 · {} 桌面软件",
+                                    inst_cnt, lnk_cnt
+                                ));
+                                new_logs.push(format!(
+                                    "桌面扫描完成：发现 {} 个原安装包，{} 个快捷方式软件",
+                                    inst_cnt, lnk_cnt
+                                ));
+                                desktop_scan_done = true;
+                            }
+                        }
                     }
-                    DesktopScanEvent::Finished(list) => {
-                        let count = list.len();
-                        let inst_cnt = list.iter().filter(|i| i.kind.is_direct_installer()).count();
-                        let lnk_cnt = count.saturating_sub(inst_cnt);
-                        self.desktop_items = list;
-                        self.desktop_scan_target_frac = 1.0;
-                        self.desktop_scan_display_frac = 1.0;
-                        self.desktop_scan_detail.clear();
-                        self.desktop_scan_started_at = None;
-                        self.toast_msg =
-                            Some(format!("发现 {} 原安装包 · {} 桌面软件", inst_cnt, lnk_cnt));
-                        new_logs.push(format!(
-                            "桌面扫描完成：发现 {} 个原安装包，{} 个快捷方式软件",
-                            inst_cnt, lnk_cnt
-                        ));
-                        desktop_scan_done = true;
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        if !desktop_scan_done {
+                            self.desktop_scan_detail.clear();
+                            self.desktop_scan_started_at = None;
+                            new_logs.push(
+                                "[异常] 后台桌面扫描线程意外断开，已自动恢复界面状态".to_string(),
+                            );
+                            self.toast_msg =
+                                Some("后台桌面扫描异常中断，已恢复状态".to_string());
+                            desktop_scan_done = true;
+                        }
+                        break;
                     }
                 }
             }
