@@ -115,6 +115,12 @@ impl DesktopCandidate {
 }
 
 #[derive(Debug, Clone)]
+pub enum DesktopScanEvent {
+    Progress { frac: f32, detail: String },
+    Finished(Vec<DesktopCandidate>),
+}
+
+#[derive(Debug, Clone)]
 pub enum ExtractEvent {
     Status { id: String, status: ExtractStatus },
     Progress { item_frac: f32, detail: String },
@@ -136,16 +142,21 @@ struct RawShortcut {
     file_ver: Option<String>,
 }
 
-/// 扫描桌面（当前用户桌面 + 公共桌面）以及可选的下载目录
-pub fn scan_desktop_candidates(
+/// 扫描桌面（当前用户桌面 + 公共桌面）以及可选的下载目录，并实时汇报各阶段真实进度
+pub fn scan_desktop_candidates<F>(
     include_installers: bool,
     include_shortcuts: bool,
     include_downloads: bool,
     existing_package_names: &HashSet<String>,
-) -> Vec<DesktopCandidate> {
+    mut on_progress: F,
+) -> Vec<DesktopCandidate>
+where
+    F: FnMut(f32, String),
+{
     let mut results = Vec::new();
     let mut seen_keys: HashSet<String> = HashSet::new();
 
+    on_progress(0.04, "正在定位桌面与目录...".to_string());
     let (user_desktop, public_desktop, downloads_dir) = resolve_windows_known_dirs();
 
     // 1. 扫描直接放在桌面 / 下载目录的安装包 (.exe / .msi / .zip)
@@ -165,7 +176,11 @@ pub fn scan_desktop_candidates(
             }
         }
 
-        for (dir, loc_label) in scan_roots {
+        let installer_span = if include_shortcuts { 0.14 } else { 0.78 };
+        let root_total = scan_roots.len().max(1);
+        for (r_idx, (dir, loc_label)) in scan_roots.into_iter().enumerate() {
+            let stage_frac = 0.06 + installer_span * (r_idx as f32 / root_total as f32);
+            on_progress(stage_frac, format!("正在扫描{}中的安装包...", loc_label));
             let Ok(entries) = fs::read_dir(&dir) else {
                 continue;
             };
@@ -236,6 +251,10 @@ pub fn scan_desktop_candidates(
             .map(|c| c.source_path.clone())
             .collect();
         if !need_ver_exes.is_empty() {
+            on_progress(
+                0.06 + installer_span * 0.85,
+                format!("正在读取 {} 个安装包的版本号...", need_ver_exes.len()),
+            );
             let ver_map = query_exe_versions_batch(&need_ver_exes);
             for item in &mut results {
                 if item.version.is_none() {
@@ -266,8 +285,23 @@ pub fn scan_desktop_candidates(
 
     // 2. 扫描桌面快捷方式 (.lnk) 对应的真实软件程序
     if include_shortcuts {
+        on_progress(0.20, "正在解析桌面快捷方式 (.lnk)...".to_string());
         let raw_shortcuts = enumerate_desktop_shortcuts();
-        for sc in raw_shortcuts {
+        let total_sc = raw_shortcuts.len();
+        if total_sc > 0 {
+            on_progress(
+                0.32,
+                format!("发现 {} 个快捷方式，正在分析软件目录...", total_sc),
+            );
+        }
+        for (idx, sc) in raw_shortcuts.into_iter().enumerate() {
+            let short_name: String = sc.name.chars().take(18).collect();
+            let step_start = 0.32 + 0.64 * (idx as f32 / total_sc.max(1) as f32);
+            on_progress(
+                step_start,
+                format!("正在分析 ({}/{})：{}", idx + 1, total_sc, short_name),
+            );
+
             let target_path = PathBuf::from(sc.target.trim());
             if !target_path.is_file() {
                 continue;
@@ -369,8 +403,16 @@ pub fn scan_desktop_candidates(
                     },
                 });
             }
+
+            let step_end = 0.32 + 0.64 * ((idx + 1) as f32 / total_sc.max(1) as f32);
+            on_progress(
+                step_end,
+                format!("已分析 ({}/{})：{}", idx + 1, total_sc, short_name),
+            );
         }
     }
+
+    on_progress(0.98, "正在整理扫描结果...".to_string());
 
     // 排序：原安装包优先，再按名称排
     results.sort_by(|a, b| {
@@ -380,6 +422,7 @@ pub fn scan_desktop_candidates(
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
 
+    on_progress(1.0, "桌面扫描完成".to_string());
     results
 }
 

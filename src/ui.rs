@@ -1,6 +1,6 @@
 use crate::desktop::{
-    scan_desktop_candidates, start_extract_queue, DesktopCandidate, DesktopSourceKind,
-    ExtractEvent, ExtractHandle, ExtractStatus,
+    scan_desktop_candidates, start_extract_queue, DesktopCandidate, DesktopScanEvent,
+    DesktopSourceKind, ExtractEvent, ExtractHandle, ExtractStatus,
 };
 use crate::icon::load_panda_avatar_texture;
 use crate::model::{ensure_valid_install_dir, AppItem, InstallStatus, InstallerKind, WindowState};
@@ -104,7 +104,11 @@ pub struct InstallerApp {
     desktop_items: Vec<DesktopCandidate>,
     desktop_scanned_once: bool,
     desktop_scan_gen: u64,
-    desktop_scan_rx: Option<Receiver<(u64, Vec<DesktopCandidate>)>>,
+    desktop_scan_rx: Option<Receiver<(u64, DesktopScanEvent)>>,
+    desktop_scan_target_frac: f32,
+    desktop_scan_display_frac: f32,
+    desktop_scan_detail: String,
+    desktop_scan_started_at: Option<Instant>,
     scan_include_installers: bool,
     scan_include_shortcuts: bool,
     scan_include_downloads: bool,
@@ -180,6 +184,10 @@ impl InstallerApp {
             desktop_scanned_once: false,
             desktop_scan_gen: 0,
             desktop_scan_rx: None,
+            desktop_scan_target_frac: 0.0,
+            desktop_scan_display_frac: 0.0,
+            desktop_scan_detail: String::new(),
+            desktop_scan_started_at: None,
             scan_include_installers: true,
             scan_include_shortcuts: true,
             scan_include_downloads: false,
@@ -297,16 +305,24 @@ impl InstallerApp {
 
         let (tx, rx) = mpsc::channel();
         self.desktop_scan_rx = Some(rx);
+        self.desktop_scan_target_frac = 0.02;
+        self.desktop_scan_display_frac = 0.0;
+        self.desktop_scan_detail = "正在准备扫描桌面...".to_string();
+        self.desktop_scan_started_at = Some(Instant::now());
         self.toast_msg = Some("正在扫描桌面...".to_string());
 
         thread::spawn(move || {
+            let tx_prog = tx.clone();
             let list = scan_desktop_candidates(
                 include_installers,
                 include_shortcuts,
                 include_downloads,
                 &existing_names,
+                move |frac, detail| {
+                    let _ = tx_prog.send((gen, DesktopScanEvent::Progress { frac, detail }));
+                },
             );
-            let _ = tx.send((gen, list));
+            let _ = tx.send((gen, DesktopScanEvent::Finished(list)));
         });
     }
 
@@ -446,22 +462,40 @@ impl InstallerApp {
             }
         }
 
+        let mut desktop_scan_done = false;
         if let Some(rx) = &self.desktop_scan_rx {
-            if let Ok((gen, list)) = rx.try_recv() {
-                if gen == self.desktop_scan_gen {
-                    let count = list.len();
-                    let inst_cnt = list.iter().filter(|i| i.kind.is_direct_installer()).count();
-                    let lnk_cnt = count.saturating_sub(inst_cnt);
-                    self.desktop_items = list;
-                    self.desktop_scan_rx = None;
-                    self.toast_msg =
-                        Some(format!("发现 {} 原安装包 · {} 桌面软件", inst_cnt, lnk_cnt));
-                    new_logs.push(format!(
-                        "桌面扫描完成：发现 {} 个原安装包，{} 个快捷方式软件",
-                        inst_cnt, lnk_cnt
-                    ));
+            while let Ok((gen, ev)) = rx.try_recv() {
+                if gen != self.desktop_scan_gen {
+                    continue;
+                }
+                match ev {
+                    DesktopScanEvent::Progress { frac, detail } => {
+                        self.desktop_scan_target_frac =
+                            self.desktop_scan_target_frac.max(frac.clamp(0.0, 1.0));
+                        self.desktop_scan_detail = detail;
+                    }
+                    DesktopScanEvent::Finished(list) => {
+                        let count = list.len();
+                        let inst_cnt = list.iter().filter(|i| i.kind.is_direct_installer()).count();
+                        let lnk_cnt = count.saturating_sub(inst_cnt);
+                        self.desktop_items = list;
+                        self.desktop_scan_target_frac = 1.0;
+                        self.desktop_scan_display_frac = 1.0;
+                        self.desktop_scan_detail.clear();
+                        self.desktop_scan_started_at = None;
+                        self.toast_msg =
+                            Some(format!("发现 {} 原安装包 · {} 桌面软件", inst_cnt, lnk_cnt));
+                        new_logs.push(format!(
+                            "桌面扫描完成：发现 {} 个原安装包，{} 个快捷方式软件",
+                            inst_cnt, lnk_cnt
+                        ));
+                        desktop_scan_done = true;
+                    }
                 }
             }
+        }
+        if desktop_scan_done {
+            self.desktop_scan_rx = None;
         }
 
         let mut install_finished = false;
@@ -1418,6 +1452,27 @@ impl InstallerApp {
 
     fn render_desktop_extract_list(&mut self, ui: &mut egui::Ui, is_busy: bool) {
         if self.desktop_scan_rx.is_some() {
+            // 在解析 .lnk 快捷方式的短暂等待期轻微平滑推进（上限 0.30，不越过真实进度阶段）
+            let mut effective_target = self.desktop_scan_target_frac;
+            if effective_target < 0.31 {
+                if let Some(started) = self.desktop_scan_started_at {
+                    let elapsed = started.elapsed().as_secs_f32();
+                    let gentle_creep = (0.04 + elapsed * 0.14).min(0.30);
+                    effective_target = effective_target.max(gentle_creep);
+                }
+            }
+            let diff = effective_target - self.desktop_scan_display_frac;
+            if diff > 0.001 {
+                self.desktop_scan_display_frac =
+                    (self.desktop_scan_display_frac + (diff * 0.22).max(0.004)).min(effective_target);
+            }
+            let bar_frac = self.desktop_scan_display_frac.clamp(0.0, 0.99);
+            let detail_text = if self.desktop_scan_detail.is_empty() {
+                "正在扫描桌面软件与安装包...".to_string()
+            } else {
+                self.desktop_scan_detail.clone()
+            };
+
             ui.centered_and_justified(|ui| {
                 ui.vertical_centered(|ui| {
                     ui.add(egui::Image::new((
@@ -1432,7 +1487,7 @@ impl InstallerApp {
                             .color(UI_INK),
                     );
                     ui.add_space(14.0);
-                    player_progress_bar(ui, 0.55, 280.0, "正在解析快捷方式与版本号...", true);
+                    player_progress_bar(ui, bar_frac, 360.0, &detail_text, true);
                 });
             });
             return;
