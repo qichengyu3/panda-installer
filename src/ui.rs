@@ -141,6 +141,7 @@ pub struct InstallerApp {
     extract_category: String,
     move_instead_of_copy: bool,
     fast_pack_store: bool,
+    extract_concurrency: usize,
     extract_worker: Option<ExtractHandle>,
     total_to_extract: usize,
     extracted_count: usize,
@@ -227,6 +228,7 @@ impl InstallerApp {
             extract_category: "本地软件提取".to_string(),
             move_instead_of_copy: false,
             fast_pack_store: false,
+            extract_concurrency: 3,
             extract_worker: None,
             total_to_extract: 0,
             extracted_count: 0,
@@ -599,6 +601,7 @@ impl InstallerApp {
             self.extract_category.clone(),
             self.move_instead_of_copy,
             self.fast_pack_store,
+            self.extract_concurrency,
         );
         self.extract_worker = Some(handle);
     }

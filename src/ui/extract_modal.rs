@@ -321,14 +321,33 @@ impl InstallerApp {
 
             ui.add_space(16.0);
 
+            let active_extracting = self
+                .desktop_items
+                .iter()
+                .filter(|i| matches!(i.status, ExtractStatus::Extracting))
+                .count();
             let progress = if self.total_to_extract > 0 {
-                ((self.extracted_count as f32 + self.current_extract_frac)
-                    / self.total_to_extract as f32)
-                    .clamp(0.0, 1.0)
+                if active_extracting > 1 {
+                    ((self.extracted_count as f32 + (active_extracting as f32 * 0.35))
+                        / self.total_to_extract as f32)
+                        .clamp(0.0, 0.99)
+                } else {
+                    ((self.extracted_count as f32 + self.current_extract_frac)
+                        / self.total_to_extract as f32)
+                        .clamp(0.0, 1.0)
+                }
             } else {
                 0.0
             };
-            let text = if is_extracting && !self.current_extract_detail.is_empty() {
+            let text = if is_extracting && active_extracting > 1 {
+                format!(
+                    "并行 {} 项 · 已完成 {}/{} ({}%)",
+                    active_extracting,
+                    self.extracted_count,
+                    self.total_to_extract,
+                    (progress * 100.0).round() as i32
+                )
+            } else if is_extracting && !self.current_extract_detail.is_empty() {
                 format!(
                     "{}/{} · {} ({}%)",
                     (self.extracted_count + 1).min(self.total_to_extract),
@@ -524,13 +543,27 @@ impl InstallerApp {
                                     }
                                 }
                                 if subtle_text_btn(ui, "未提取").clicked() {
+                                    let mut skipped_dup_lnk = 0usize;
                                     for i in &mut self.desktop_items {
                                         if visible_ids.contains(&i.id) {
-                                            i.selected = !matches!(
+                                            let is_unextracted = !matches!(
                                                 i.status,
                                                 ExtractStatus::AlreadyExists | ExtractStatus::Done
                                             );
+                                            if is_unextracted && i.has_direct_installer {
+                                                // 已有同名官方原安装包：自动跳过大体积快捷方式目录，避免重复提取两份
+                                                i.selected = false;
+                                                skipped_dup_lnk += 1;
+                                            } else {
+                                                i.selected = is_unextracted;
+                                            }
                                         }
+                                    }
+                                    if skipped_dup_lnk > 0 {
+                                        self.toast_msg = Some(format!(
+                                            "已优先勾选官方原安装包，自动跳过 {} 个重复的桌面快捷方式",
+                                            skipped_dup_lnk
+                                        ));
                                     }
                                 }
                                 if subtle_text_btn(ui, "全部选择").clicked() {
@@ -604,6 +637,20 @@ impl InstallerApp {
                             .clicked()
                             {
                                 self.move_instead_of_copy = !self.move_instead_of_copy;
+                            }
+                            if inline_dot_toggle(
+                                ui,
+                                &format!("并发提取 · {} 线程", self.extract_concurrency),
+                                self.extract_concurrency > 1,
+                            )
+                            .on_hover_text("点击切换并发打包线程数（1~4 线程，默认 3 线程并行提速）")
+                            .clicked()
+                            {
+                                self.extract_concurrency = if self.extract_concurrency >= 4 {
+                                    1
+                                } else {
+                                    self.extract_concurrency + 1
+                                };
                             }
                             ui.add_space(10.0);
                             ui.label(RichText::new("入库分类:").size(12.0).color(UI_MUTED));

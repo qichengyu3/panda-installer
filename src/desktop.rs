@@ -2,14 +2,14 @@ use crate::model::{append_version_to_stem, extract_version_from_name, normalize_
 use crate::scanner::query_exe_versions_batch;
 use chrono::Local;
 use serde::Deserialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use zip::write::SimpleFileOptions;
 use zip::CompressionMethod;
@@ -72,6 +72,7 @@ pub struct DesktopCandidate {
     pub kind: DesktopSourceKind,
     pub size_bytes: u64,
     pub size_capped: bool,
+    pub has_direct_installer: bool,
     pub warning: Option<String>,
     pub selected: bool,
     pub status: ExtractStatus,
@@ -234,6 +235,7 @@ where
                     kind: DesktopSourceKind::InstallerFile { ext: ext_lower },
                     size_bytes,
                     size_capped: false,
+                    has_direct_installer: false,
                     warning,
                     selected: false,
                     status: ExtractStatus::Pending,
@@ -400,6 +402,7 @@ where
                     },
                     size_bytes,
                     size_capped: capped,
+                    has_direct_installer,
                     warning,
                     selected: false,
                     status: if already {
@@ -411,6 +414,15 @@ where
             } else {
                 // 位于公共目录或盘符根目录（如 E:\vmware.exe、D:\apps\QQ.exe），防止误打包整个盘
                 let size_bytes = fs::metadata(&target_path).map(|m| m.len()).unwrap_or(0);
+                let sc_norm: String = crate::model::install_subdir_name(&sc.name)
+                    .to_ascii_lowercase()
+                    .chars()
+                    .filter(|ch| ch.is_ascii_alphanumeric())
+                    .collect();
+                let has_direct_installer = sc_norm.len() >= 3
+                    && installer_norm_names
+                        .iter()
+                        .any(|ins| ins.contains(&sc_norm) || sc_norm.contains(ins.as_str()));
                 results.push(DesktopCandidate {
                     id: target_key,
                     name: sc.name,
@@ -420,7 +432,12 @@ where
                     kind: DesktopSourceKind::ShortcutSingleExe,
                     size_bytes,
                     size_capped: false,
-                    warning: Some("位于盘符/公共根目录，仅打包单文件；若非单文件软件请用原安装包".to_string()),
+                    has_direct_installer,
+                    warning: Some(if has_direct_installer {
+                        "已有原安装包，建议优先提取原包（体积更小更稳）".to_string()
+                    } else {
+                        "位于盘符/公共根目录，仅打包单文件；若非单文件软件请用原安装包".to_string()
+                    }),
                     selected: false,
                     status: if already {
                         ExtractStatus::AlreadyExists
@@ -452,23 +469,21 @@ where
     results
 }
 
-/// 启动后台提取队列（复制/移动安装包，或把软件目录打包成 .zip 放入 packages/）
+/// 启动后台多线程提取队列（默认 3 线程并行复制/移动安装包或打包 .zip 放入 packages/）
 pub fn start_extract_queue(
     items: Vec<DesktopCandidate>,
     packages_dir: PathBuf,
     category_subdir: String,
     move_installers: bool,
     fast_pack_store: bool,
+    concurrency: usize,
 ) -> ExtractHandle {
     let (tx, rx) = mpsc::channel();
     let stop_all = Arc::new(AtomicBool::new(false));
     let stop_flag = Arc::clone(&stop_all);
+    let worker_threads = concurrency.clamp(1, 4).min(items.len().max(1));
 
     thread::spawn(move || {
-        let mut success = 0usize;
-        let mut failed = 0usize;
-        let mut skipped = 0usize;
-
         let dest_dir = if category_subdir.trim().is_empty() {
             packages_dir.clone()
         } else {
@@ -485,131 +500,179 @@ pub fn start_extract_queue(
             return;
         }
 
+        let total_items = items.len();
         send_log(
             &tx,
             format!(
-                "开始提取共 {} 项到: {}",
-                items.len(),
+                "开始并发提取共 {} 项（{} 线程并行）到: {}",
+                total_items,
+                worker_threads,
                 dest_dir.display()
             ),
         );
 
-        for item in items {
-            if stop_flag.load(Ordering::SeqCst) {
-                let _ = tx.send(ExtractEvent::Status {
-                    id: item.id,
-                    status: ExtractStatus::Skipped,
-                });
-                skipped += 1;
-                continue;
-            }
+        let queue = Arc::new(Mutex::new(VecDeque::from(items)));
+        let counters = Arc::new(Mutex::new((0usize, 0usize, 0usize))); // (success, failed, skipped)
+        let out_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let dest_dir_arc = Arc::new(dest_dir);
+        let mut handles = Vec::with_capacity(worker_threads);
 
-            let _ = tx.send(ExtractEvent::Status {
-                id: item.id.clone(),
-                status: ExtractStatus::Extracting,
-            });
+        for _ in 0..worker_threads {
+            let q = Arc::clone(&queue);
+            let cnt = Arc::clone(&counters);
+            let locks = Arc::clone(&out_locks);
+            let dst = Arc::clone(&dest_dir_arc);
+            let st = Arc::clone(&stop_flag);
+            let tx_w = tx.clone();
 
-            // 提取前先校验 packages 目标盘剩余空间，防止把 U 盘或系统盘写爆
-            #[cfg(target_os = "windows")]
-            if let Some((avail, _)) = crate::model::win_pos::disk_space_for_path(&dest_dir) {
-                let needed = item
-                    .size_bytes
-                    .min(MAX_PACK_DIR_BYTES)
-                    .saturating_add(64 * 1024 * 1024);
-                let is_same_drive_move = move_installers
-                    && item.kind.is_direct_installer()
-                    && item
-                        .source_path
-                        .to_string_lossy()
-                        .get(..2)
-                        .zip(dest_dir.to_string_lossy().get(..2))
-                        .is_some_and(|(a, b)| a.ends_with(':') && a.eq_ignore_ascii_case(b));
-                if !is_same_drive_move && avail < needed {
-                    let msg = format!(
-                        "目标盘空间不足：当前仅剩 {}，提取 [{}] 预计需要 {}",
-                        crate::model::format_bytes_human(avail),
-                        item.name,
-                        crate::model::format_bytes_human(needed)
-                    );
-                    failed += 1;
-                    send_log(&tx, format!("[{}] 提取失败: {}", item.name, msg));
-                    let _ = tx.send(ExtractEvent::Status {
-                        id: item.id,
-                        status: ExtractStatus::Failed(msg),
-                    });
-                    continue;
-                }
-            }
+            let h = thread::spawn(move || loop {
+                let next_item = q.lock().ok().and_then(|mut guard| guard.pop_front());
+                let Some(item) = next_item else {
+                    break;
+                };
 
-            let out_name = item.output_filename();
-            let dest_path = dest_dir.join(&out_name);
-            // 原子写入保护：先写入 .part 临时文件，全部完成后再重命名，防止中断留下损坏包
-            let part_path = dest_dir.join(format!("{}.part", out_name));
-            let _ = fs::remove_file(&part_path);
-
-            let res = match &item.kind {
-                DesktopSourceKind::InstallerFile { .. } => extract_installer_file(
-                    &item.source_path,
-                    &part_path,
-                    &dest_path,
-                    item.size_bytes,
-                    move_installers,
-                    &stop_flag,
-                    &tx,
-                ),
-                DesktopSourceKind::ShortcutAppDir {
-                    app_dir,
-                    main_exe_rel,
-                } => pack_dir_to_zip(
-                    app_dir,
-                    main_exe_rel,
-                    item.size_bytes,
-                    &part_path,
-                    fast_pack_store,
-                    &stop_flag,
-                    &tx,
-                )
-                .and_then(|()| replace_file_safely(&part_path, &dest_path)),
-                DesktopSourceKind::ShortcutSingleExe => pack_single_exe_to_zip(
-                    &item.source_path,
-                    &part_path,
-                    item.size_bytes,
-                    &stop_flag,
-                    &tx,
-                )
-                .and_then(|()| replace_file_safely(&part_path, &dest_path)),
-            };
-
-            match res {
-                Ok(()) => {
-                    success += 1;
-                    send_log(&tx, format!("[{}] 提取成功 -> {}", item.name, out_name));
-                    let _ = tx.send(ExtractEvent::Status {
-                        id: item.id,
-                        status: ExtractStatus::Done,
-                    });
-                }
-                Err(e) if e == "__STOPPED__" => {
-                    skipped += 1;
-                    let _ = fs::remove_file(&part_path);
-                    send_log(&tx, format!("[{}] 已取消提取", item.name));
-                    let _ = tx.send(ExtractEvent::Status {
+                if st.load(Ordering::SeqCst) {
+                    let _ = tx_w.send(ExtractEvent::Status {
                         id: item.id,
                         status: ExtractStatus::Skipped,
                     });
+                    if let Ok(mut c) = cnt.lock() {
+                        c.2 += 1;
+                    }
+                    continue;
                 }
-                Err(e) => {
-                    failed += 1;
-                    let _ = fs::remove_file(&part_path);
-                    send_log(&tx, format!("[{}] 提取失败: {}", item.name, e));
-                    let _ = tx.send(ExtractEvent::Status {
-                        id: item.id,
-                        status: ExtractStatus::Failed(e),
-                    });
+
+                let _ = tx_w.send(ExtractEvent::Status {
+                    id: item.id.clone(),
+                    status: ExtractStatus::Extracting,
+                });
+
+                // 提取前先校验 packages 目标盘剩余空间，防止把 U 盘或系统盘写爆
+                #[cfg(target_os = "windows")]
+                if let Some((avail, _)) = crate::model::win_pos::disk_space_for_path(&dst) {
+                    let needed = item
+                        .size_bytes
+                        .min(MAX_PACK_DIR_BYTES)
+                        .saturating_add(64 * 1024 * 1024);
+                    let is_same_drive_move = move_installers
+                        && item.kind.is_direct_installer()
+                        && item
+                            .source_path
+                            .to_string_lossy()
+                            .get(..2)
+                            .zip(dst.to_string_lossy().get(..2))
+                            .is_some_and(|(a, b)| a.ends_with(':') && a.eq_ignore_ascii_case(b));
+                    if !is_same_drive_move && avail < needed {
+                        let msg = format!(
+                            "目标盘空间不足：当前仅剩 {}，提取 [{}] 预计需要 {}",
+                            crate::model::format_bytes_human(avail),
+                            item.name,
+                            crate::model::format_bytes_human(needed)
+                        );
+                        if let Ok(mut c) = cnt.lock() {
+                            c.1 += 1;
+                        }
+                        send_log(&tx_w, format!("[{}] 提取失败: {}", item.name, msg));
+                        let _ = tx_w.send(ExtractEvent::Status {
+                            id: item.id,
+                            status: ExtractStatus::Failed(msg),
+                        });
+                        continue;
+                    }
                 }
-            }
+
+                let out_name = item.output_filename();
+                // 同名输出文件互斥锁，防止并发线程同时写入同一个 .part 文件
+                let lock_key = out_name.to_lowercase();
+                let file_mutex = locks.lock().ok().map(|mut map| {
+                    map.entry(lock_key)
+                        .or_insert_with(|| Arc::new(Mutex::new(())))
+                        .clone()
+                });
+                let _file_guard = file_mutex.as_ref().and_then(|m| m.lock().ok());
+
+                let dest_path = dst.join(&out_name);
+                // 原子写入保护：先写入 .part 临时文件，全部完成后再重命名，防止中断留下损坏包
+                let part_path = dst.join(format!("{}.part", out_name));
+                let _ = fs::remove_file(&part_path);
+
+                let res = match &item.kind {
+                    DesktopSourceKind::InstallerFile { .. } => extract_installer_file(
+                        &item.source_path,
+                        &part_path,
+                        &dest_path,
+                        item.size_bytes,
+                        move_installers,
+                        &st,
+                        &tx_w,
+                    ),
+                    DesktopSourceKind::ShortcutAppDir {
+                        app_dir,
+                        main_exe_rel,
+                    } => pack_dir_to_zip(
+                        app_dir,
+                        main_exe_rel,
+                        item.size_bytes,
+                        &part_path,
+                        fast_pack_store,
+                        &st,
+                        &tx_w,
+                    )
+                    .and_then(|()| replace_file_safely(&part_path, &dest_path)),
+                    DesktopSourceKind::ShortcutSingleExe => pack_single_exe_to_zip(
+                        &item.source_path,
+                        &part_path,
+                        item.size_bytes,
+                        &st,
+                        &tx_w,
+                    )
+                    .and_then(|()| replace_file_safely(&part_path, &dest_path)),
+                };
+
+                match res {
+                    Ok(()) => {
+                        if let Ok(mut c) = cnt.lock() {
+                            c.0 += 1;
+                        }
+                        send_log(&tx_w, format!("[{}] 提取成功 -> {}", item.name, out_name));
+                        let _ = tx_w.send(ExtractEvent::Status {
+                            id: item.id,
+                            status: ExtractStatus::Done,
+                        });
+                    }
+                    Err(e) if e == "__STOPPED__" => {
+                        if let Ok(mut c) = cnt.lock() {
+                            c.2 += 1;
+                        }
+                        let _ = fs::remove_file(&part_path);
+                        send_log(&tx_w, format!("[{}] 已取消提取", item.name));
+                        let _ = tx_w.send(ExtractEvent::Status {
+                            id: item.id,
+                            status: ExtractStatus::Skipped,
+                        });
+                    }
+                    Err(e) => {
+                        if let Ok(mut c) = cnt.lock() {
+                            c.1 += 1;
+                        }
+                        let _ = fs::remove_file(&part_path);
+                        send_log(&tx_w, format!("[{}] 提取失败: {}", item.name, e));
+                        let _ = tx_w.send(ExtractEvent::Status {
+                            id: item.id,
+                            status: ExtractStatus::Failed(e),
+                        });
+                    }
+                }
+            });
+            handles.push(h);
         }
 
+        for h in handles {
+            let _ = h.join();
+        }
+
+        let (success, failed, skipped) = counters.lock().map(|c| *c).unwrap_or((0, 0, 0));
         send_log(
             &tx,
             format!(
