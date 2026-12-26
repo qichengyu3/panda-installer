@@ -3,7 +3,7 @@ use crate::desktop::{
     ExtractEvent, ExtractHandle, ExtractStatus,
 };
 use crate::icon::{load_gemini_nebula_texture, load_panda_avatar_texture};
-use crate::model::{AppItem, InstallStatus, WindowState};
+use crate::model::{ensure_valid_install_dir, AppItem, InstallStatus, WindowState};
 use crate::runner::{start_install_queue, InstallHandle, WorkerEvent};
 use crate::scanner::{
     config_path_for_packages_dir, load_saved_config, rename_packages_with_versions,
@@ -101,6 +101,8 @@ pub struct InstallerApp {
     // 共用状态
     window_title: String,
     window_state_path: PathBuf,
+    use_acrylic_glass: bool,
+    is_software_render: bool,
     cached_hwnd: Option<isize>,
     titlebar_applied: bool,
     pending_restore_pos: Option<(i32, i32)>,
@@ -124,6 +126,8 @@ impl InstallerApp {
         window_state_path: PathBuf,
         initial_zoom: f32,
         pending_restore_pos: Option<(i32, i32)>,
+        use_acrylic_glass: bool,
+        is_software_render: bool,
     ) -> Self {
         setup_chinese_fonts(&cc.egui_ctx);
         configure_gemini_style(&cc.egui_ctx);
@@ -131,15 +135,17 @@ impl InstallerApp {
         let packages_dir = resolve_default_packages_dir();
         let cfg_path = config_path_for_packages_dir(&packages_dir);
         let saved = load_saved_config(&cfg_path);
+        let (valid_install_dir, install_dir_adjusted) =
+            ensure_valid_install_dir(&saved.install_dir);
         let panda_avatar = load_panda_avatar_texture(&cc.egui_ctx);
-        let nebula_bg = load_gemini_nebula_texture(&cc.egui_ctx);
+        let nebula_bg = load_gemini_nebula_texture(&cc.egui_ctx, use_acrylic_glass);
 
         let mut app = Self {
             active_tab: ActiveTab::InstallList,
             panda_avatar,
             nebula_bg,
             packages_dir,
-            install_dir: saved.install_dir,
+            install_dir: valid_install_dir,
             apply_install_dir: saved.apply_install_dir,
             create_shortcut_for_zip: saved.create_desktop_shortcut_for_zip,
             items: Vec::new(),
@@ -175,6 +181,8 @@ impl InstallerApp {
             show_logs: false,
             window_title,
             window_state_path,
+            use_acrylic_glass,
+            is_software_render,
             cached_hwnd: None,
             titlebar_applied: false,
             pending_restore_pos,
@@ -186,6 +194,13 @@ impl InstallerApp {
             pending_dpi_refit: false,
             ui_zoom: initial_zoom,
         };
+        if install_dir_adjusted {
+            let cur = app.install_dir.clone();
+            app.push_log(format!(
+                "提示：原安装盘符在本机不存在，已自动切换默认安装目录为 {}",
+                cur
+            ));
+        }
         // 异步启动首次扫描：主线程零阻塞，窗口瞬间弹出
         app.trigger_packages_scan(false);
         app
@@ -524,7 +539,11 @@ impl InstallerApp {
 
 impl eframe::App for InstallerApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        egui::Rgba::TRANSPARENT.to_array()
+        if self.use_acrylic_glass {
+            egui::Rgba::TRANSPARENT.to_array()
+        } else {
+            Color32::from_rgb(10, 10, 17).to_normalized_gamma_f32()
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -569,11 +588,11 @@ impl eframe::App for InstallerApp {
             self.cached_hwnd = crate::model::win_pos::find_window_handle(&self.window_title);
         }
 
-        // 首帧开启 Windows 11 暗色原生 Acrylic 毛玻璃
+        // 首帧按 Win10/Win11 版本自适应应用深色标题栏与原生 Acrylic 毛玻璃
         if !self.titlebar_applied {
             #[cfg(target_os = "windows")]
             if let Some(hwnd) = self.cached_hwnd {
-                if crate::model::win_pos::apply_gemini_frosted_glass(hwnd) {
+                if crate::model::win_pos::apply_gemini_frosted_glass(hwnd, self.use_acrylic_glass) {
                     self.titlebar_applied = true;
                 }
             }
@@ -674,8 +693,8 @@ impl eframe::App for InstallerApp {
                         self.render_topbar(ui, is_busy);
                     });
 
-                // 边缘流动极光边框
-                draw_flowing_border_glow(ctx, ui.painter(), full_rect);
+                // 边缘流动极光边框（软件渲染模式降低重绘帧率，保持低 CPU 占用）
+                draw_flowing_border_glow(ctx, ui.painter(), full_rect, self.is_software_render);
 
                 // 2. 底部磨砂状态与一键操作栏
                 egui::TopBottomPanel::bottom("gemini_bottom")
@@ -928,6 +947,7 @@ impl InstallerApp {
                                 }
                                 if let Some(dir) = dlg.pick_folder() {
                                     self.install_dir = dir.display().to_string();
+                                    self.trigger_packages_scan(false);
                                 }
                             }
 
@@ -1560,7 +1580,7 @@ impl InstallerApp {
             let text = if is_extracting && !self.current_extract_detail.is_empty() {
                 format!(
                     "{}/{} · {} ({}%)",
-                    self.extracted_count + 1,
+                    (self.extracted_count + 1).min(self.total_to_extract),
                     self.total_to_extract,
                     self.current_extract_detail,
                     (progress * 100.0).round() as i32
@@ -1703,8 +1723,13 @@ impl InstallerApp {
             });
 
         if open_dir {
-            let _ = std::fs::create_dir_all(&self.packages_dir);
-            let _ = Command::new("explorer").arg(&self.packages_dir).spawn();
+            let target_dir = if modal.is_extract {
+                self.packages_dir.clone()
+            } else {
+                PathBuf::from(self.install_dir.trim())
+            };
+            let _ = std::fs::create_dir_all(&target_dir);
+            let _ = Command::new("explorer").arg(&target_dir).spawn();
         }
         if goto_install {
             self.active_tab = ActiveTab::InstallList;
@@ -1944,11 +1969,17 @@ fn status_pill(
 }
 
 /// 在窗口内容外缘绘制柔和流动的 Gemini 极光流光边框（冰白 -> 淡蓝 -> 靛紫）
-fn draw_flowing_border_glow(ctx: &egui::Context, painter: &egui::Painter, rect: egui::Rect) {
+fn draw_flowing_border_glow(
+    ctx: &egui::Context,
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    is_software_render: bool,
+) {
     if ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
         return;
     }
-    ctx.request_repaint_after(Duration::from_millis(33));
+    let interval_ms = if is_software_render { 66 } else { 33 };
+    ctx.request_repaint_after(Duration::from_millis(interval_ms));
 
     let t = (ctx.input(|i| i.time) as f32) * 0.22; // 柔和匀速绕行
     let inset = rect.shrink(1.0);

@@ -827,25 +827,29 @@ fn is_already_compressed_ext(path: &Path) -> bool {
     )
 }
 
-/// 解析用户桌面、公共桌面、下载目录
+/// 解析用户桌面、公共桌面、下载目录（通过 SHGetKnownFolderPath 兼容 Win10/11 OneDrive 重定向与自定义路径）
 fn resolve_windows_known_dirs() -> (Option<PathBuf>, Option<PathBuf>, Option<PathBuf>) {
-    let user_profile = std::env::var("USERPROFILE").ok().map(PathBuf::from);
-    let public_profile = std::env::var("PUBLIC")
-        .ok()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Users\Public"));
-
-    let user_desktop = user_profile
-        .as_ref()
-        .map(|p| p.join("Desktop"))
-        .filter(|p| p.exists());
-    let downloads = user_profile
-        .as_ref()
-        .map(|p| p.join("Downloads"))
-        .filter(|p| p.exists());
-    let public_desktop = Some(public_profile.join("Desktop")).filter(|p| p.exists());
-
-    (user_desktop, public_desktop, downloads)
+    #[cfg(target_os = "windows")]
+    {
+        (
+            crate::model::win_pos::known_user_desktop(),
+            crate::model::win_pos::known_public_desktop(),
+            crate::model::win_pos::known_downloads_dir(),
+        )
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let user_profile = std::env::var("USERPROFILE").ok().map(PathBuf::from);
+        let user_desktop = user_profile
+            .as_ref()
+            .map(|p| p.join("Desktop"))
+            .filter(|p| p.exists());
+        let downloads = user_profile
+            .as_ref()
+            .map(|p| p.join("Downloads"))
+            .filter(|p| p.exists());
+        (user_desktop, None, downloads)
+    }
 }
 
 /// 一次性调用 PowerShell COM 枚举用户桌面 + 公共桌面的所有 .lnk 快捷方式
@@ -1119,4 +1123,33 @@ pub fn sanitize_filename(name: &str) -> String {
 fn send_log(tx: &Sender<ExtractEvent>, msg: String) {
     let ts = Local::now().format("%H:%M:%S");
     let _ = tx.send(ExtractEvent::Log(format!("[{}] {}", ts, msg)));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_skip_chat_and_cache_dirs() {
+        assert!(should_skip_cache_dir("tdata"));
+        assert!(should_skip_cache_dir("User Data"));
+        assert!(should_skip_cache_dir("WeChat Files"));
+        assert!(should_skip_cache_dir("GPUCache"));
+        assert!(!should_skip_cache_dir("bin"));
+        assert!(!should_skip_cache_dir("resources"));
+    }
+
+    #[test]
+    fn test_skip_junk_files() {
+        assert!(should_skip_junk_file("debug.log"));
+        assert!(should_skip_junk_file("crash.dmp"));
+        assert!(should_skip_junk_file("ffmpeg.dll.bak"));
+        assert!(!should_skip_junk_file("Telegram.exe"));
+    }
+
+    #[test]
+    fn test_sanitize_filename() {
+        assert_eq!(sanitize_filename("App:v1/2*3?"), "App_v1_2_3_");
+        assert_eq!(sanitize_filename("..."), "app");
+    }
 }

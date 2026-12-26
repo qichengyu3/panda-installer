@@ -19,10 +19,12 @@ pub fn load_panda_avatar_texture(ctx: &egui::Context) -> egui::TextureHandle {
 }
 
 /// 生成 Gemini 桌面端标志性的深邃靛紫极光渐变背景纹理（128x128 GPU 线性插值，<1ms 启动）
-pub fn load_gemini_nebula_texture(ctx: &egui::Context) -> egui::TextureHandle {
+/// `translucent = true` 时（Win11 原生 Acrylic）采用半透明叠加；Win10 或软件渲染模式用不透明深靛紫保证丝滑与高对比
+pub fn load_gemini_nebula_texture(ctx: &egui::Context, translucent: bool) -> egui::TextureHandle {
     let w = 128usize;
     let h = 128usize;
     let mut pixels = Vec::with_capacity(w * h * 4);
+    let bg_alpha = if translucent { 158u8 } else { 255u8 };
 
     for y in 0..h {
         let v = y as f32 / (h - 1) as f32;
@@ -61,8 +63,7 @@ pub fn load_gemini_nebula_texture(ctx: &egui::Context) -> egui::TextureHandle {
             pixels.push(r.clamp(0.0, 255.0) as u8);
             pixels.push(g.clamp(0.0, 255.0) as u8);
             pixels.push(b.clamp(0.0, 255.0) as u8);
-            // 半透明叠加在 Windows 原生 Acrylic 毛玻璃之上，既保留靛紫极光又透出磨砂桌面
-            pixels.push(158u8);
+            pixels.push(bg_alpha);
         }
     }
 

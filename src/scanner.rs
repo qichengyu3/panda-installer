@@ -7,12 +7,21 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-/// 解析默认安装包目录：优先取 exe 同级的 packages/，不存在则取当前工作目录的 packages/
+/// 解析默认安装包目录：
+/// - 独立打包运行（非 target/debug、target/release）时，始终锁定 exe 同级的 packages/（避免 UAC 提权后 CWD 落到 System32）
+/// - 开发态 cargo run 时，优先取工作目录的 packages/
 pub fn resolve_default_packages_dir() -> PathBuf {
     if let Ok(exe_path) = std::env::current_exe() {
         if let Some(exe_dir) = exe_path.parent() {
             let candidate = exe_dir.join("packages");
             if candidate.exists() {
+                return candidate;
+            }
+            let dir_low = exe_dir.display().to_string().to_lowercase();
+            let in_cargo_target =
+                dir_low.ends_with(r"\target\debug") || dir_low.ends_with(r"\target\release");
+            if !in_cargo_target {
+                let _ = fs::create_dir_all(&candidate);
                 return candidate;
             }
         }
@@ -352,13 +361,25 @@ fn collect_installed_app_keywords(install_dir: &str) -> Vec<String> {
         }
     }
 
-    // 2. 用户桌面与公共桌面的快捷方式名称
+    // 2. 用户桌面与公共桌面的快捷方式名称（通过 SHGetKnownFolderPath 自动兼容 OneDrive 重定向桌面）
     let mut desktop_dirs = Vec::new();
-    if let Ok(up) = std::env::var("USERPROFILE") {
-        desktop_dirs.push(PathBuf::from(up).join("Desktop"));
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(d) = crate::model::win_pos::known_user_desktop() {
+            desktop_dirs.push(d);
+        }
+        if let Some(d) = crate::model::win_pos::known_public_desktop() {
+            if !desktop_dirs.contains(&d) {
+                desktop_dirs.push(d);
+            }
+        }
     }
-    let pub_dir = std::env::var("PUBLIC").unwrap_or_else(|_| r"C:\Users\Public".to_string());
-    desktop_dirs.push(PathBuf::from(pub_dir).join("Desktop"));
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Ok(up) = std::env::var("USERPROFILE") {
+            desktop_dirs.push(PathBuf::from(up).join("Desktop"));
+        }
+    }
     for d in desktop_dirs {
         if let Ok(rd) = fs::read_dir(d) {
             for e in rd.flatten() {

@@ -110,8 +110,38 @@ pub struct SavedConfig {
     pub apps: Vec<SavedAppEntry>,
 }
 
-fn default_install_dir() -> String {
-    "D:\\Software".to_string()
+pub fn default_install_dir() -> String {
+    #[cfg(target_os = "windows")]
+    {
+        if win_pos::is_fixed_drive_available("D:\\") {
+            "D:\\Software".to_string()
+        } else {
+            "C:\\Software".to_string()
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        "D:\\Software".to_string()
+    }
+}
+
+/// 校验安装目录所在盘符是否存在；若旧电脑配置指向不存在的盘符（如新机只有 C 盘），自动回退到本机可用默认目录
+pub fn ensure_valid_install_dir(raw: &str) -> (String, bool) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return (default_install_dir(), true);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let bytes = trimmed.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            let root = format!("{}:\\", (bytes[0] as char).to_ascii_uppercase());
+            if !std::path::Path::new(&root).exists() {
+                return (default_install_dir(), true);
+            }
+        }
+    }
+    (trimmed.to_string(), false)
 }
 
 fn default_true() -> bool {
@@ -181,6 +211,7 @@ impl WindowState {
 #[cfg(target_os = "windows")]
 pub mod win_pos {
     use std::ffi::c_void;
+    use std::path::PathBuf;
 
     #[repr(C)]
     #[derive(Default)]
@@ -197,13 +228,60 @@ pub mod win_pos {
         y: i32,
     }
 
+    #[repr(C)]
+    struct RtlOsVersionInfoW {
+        dw_os_version_info_size: u32,
+        dw_major_version: u32,
+        dw_minor_version: u32,
+        dw_build_number: u32,
+        dw_platform_id: u32,
+        sz_csd_version: [u16; 128],
+    }
+
+    #[repr(C)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
     const SWP_NOSIZE: u32 = 0x0001;
     const SWP_NOZORDER: u32 = 0x0004;
     const MONITOR_DEFAULTTONULL: u32 = 0;
+    const DRIVE_FIXED: u32 = 3;
+
+    // FOLDERID_Desktop {B4BFCC3A-DB2C-424C-B029-7FE99A87C641}
+    const FOLDERID_DESKTOP: Guid = Guid {
+        data1: 0xB4BF_CC3A,
+        data2: 0xDB2C,
+        data3: 0x424C,
+        data4: [0xB0, 0x29, 0x7F, 0xE9, 0x9A, 0x87, 0xC6, 0x41],
+    };
+    // FOLDERID_PublicDesktop {C4AA340D-F20F-4863-AFEF-F87EF2E6BA25}
+    const FOLDERID_PUBLIC_DESKTOP: Guid = Guid {
+        data1: 0xC4AA_340D,
+        data2: 0xF20F,
+        data3: 0x4863,
+        data4: [0xAF, 0xEF, 0xF8, 0x7E, 0xF2, 0xE6, 0xBA, 0x25],
+    };
+    // FOLDERID_Downloads {374DE290-123F-4565-9164-39C4925E467B}
+    const FOLDERID_DOWNLOADS: Guid = Guid {
+        data1: 0x374D_E290,
+        data2: 0x123F,
+        data3: 0x4565,
+        data4: [0x91, 0x64, 0x39, 0xC4, 0x92, 0x5E, 0x46, 0x7B],
+    };
 
     #[link(name = "user32")]
     extern "system" {
         fn FindWindowW(lp_class_name: *const u16, lp_window_name: *const u16) -> *mut c_void;
+        fn EnumWindows(
+            lp_enum_func: unsafe extern "system" fn(*mut c_void, isize) -> i32,
+            l_param: isize,
+        ) -> i32;
+        fn GetWindowThreadProcessId(hwnd: *mut c_void, lpdw_process_id: *mut u32) -> u32;
+        fn IsWindowVisible(hwnd: *mut c_void) -> i32;
         fn GetWindowRect(hwnd: *mut c_void, lp_rect: *mut Rect) -> i32;
         fn IsIconic(hwnd: *mut c_void) -> i32;
         fn MonitorFromPoint(pt: Point, dw_flags: u32) -> *mut c_void;
@@ -226,25 +304,27 @@ pub mod win_pos {
         cy_bottom_height: i32,
     }
 
-    #[repr(C)]
-    struct AccentPolicy {
-        accent_state: u32,
-        accent_flags: u32,
-        gradient_color: u32,
-        animation_id: u32,
-    }
-
-    #[repr(C)]
-    struct WindowCompositionAttribData {
-        attrib: u32,
-        pv_data: *mut c_void,
-        cb_data: usize,
-    }
-
     #[link(name = "kernel32")]
     extern "system" {
+        fn GetCurrentProcessId() -> u32;
+        fn GetDriveTypeW(lp_root_path_name: *const u16) -> u32;
         fn GetModuleHandleA(lp_module_name: *const i8) -> *mut c_void;
         fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const i8) -> *mut c_void;
+    }
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHGetKnownFolderPath(
+            rfid: *const Guid,
+            dw_flags: u32,
+            h_token: *mut c_void,
+            ppsz_path: *mut *mut u16,
+        ) -> i32;
+    }
+
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoTaskMemFree(pv: *mut c_void);
     }
 
     #[link(name = "dwmapi")]
@@ -258,8 +338,130 @@ pub mod win_pos {
         ) -> i32;
     }
 
-    /// 查找并缓存当前应用窗口 HWND（避免每帧重复全局遍历窗口树）
+    /// 获取真实 Windows 构建号（通过 ntdll!RtlGetVersion，不受兼容层版本伪装影响）
+    /// Win10: 10240..19045；Win11 21H2: 22000；Win11 22H2+: >= 22621
+    pub fn windows_build_number() -> u32 {
+        unsafe {
+            let hmod = GetModuleHandleA(c"ntdll.dll".as_ptr());
+            if hmod.is_null() {
+                return 0;
+            }
+            let proc = GetProcAddress(hmod, c"RtlGetVersion".as_ptr());
+            if proc.is_null() {
+                return 0;
+            }
+            type RtlGetVersionFn = unsafe extern "system" fn(*mut RtlOsVersionInfoW) -> i32;
+            let func: RtlGetVersionFn = std::mem::transmute(proc);
+            let mut info = RtlOsVersionInfoW {
+                dw_os_version_info_size: std::mem::size_of::<RtlOsVersionInfoW>() as u32,
+                dw_major_version: 0,
+                dw_minor_version: 0,
+                dw_build_number: 0,
+                dw_platform_id: 0,
+                sz_csd_version: [0; 128],
+            };
+            if func(&mut info) == 0 {
+                info.dw_build_number
+            } else {
+                0
+            }
+        }
+    }
+
+    /// 是否支持 Windows 11 22H2+ 原生无卡顿 Acrylic 系统材质（build >= 22621）
+    pub fn supports_win11_native_acrylic() -> bool {
+        windows_build_number() >= 22621
+    }
+
+    /// 判断指定盘符（如 "D:\\"）是否为本机存在的固定硬盘分区
+    pub fn is_fixed_drive_available(root: &str) -> bool {
+        let wide: Vec<u16> = root.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe { GetDriveTypeW(wide.as_ptr()) == DRIVE_FIXED }
+    }
+
+    /// 通过 Win32 SHGetKnownFolderPath 精准读取已知目录（自动兼容 OneDrive 重定向桌面/自定义下载目录）
+    fn query_known_folder(guid: &Guid) -> Option<PathBuf> {
+        let mut raw_ptr: *mut u16 = std::ptr::null_mut();
+        let hr = unsafe { SHGetKnownFolderPath(guid, 0, std::ptr::null_mut(), &mut raw_ptr) };
+        if hr != 0 || raw_ptr.is_null() {
+            return None;
+        }
+        let mut len = 0usize;
+        unsafe {
+            while *raw_ptr.add(len) != 0 {
+                len += 1;
+            }
+            let slice = std::slice::from_raw_parts(raw_ptr, len);
+            let path = PathBuf::from(String::from_utf16_lossy(slice));
+            CoTaskMemFree(raw_ptr as *mut c_void);
+            if path.exists() {
+                Some(path)
+            } else {
+                None
+            }
+        }
+    }
+
+    pub fn known_user_desktop() -> Option<PathBuf> {
+        query_known_folder(&FOLDERID_DESKTOP).or_else(|| {
+            std::env::var("USERPROFILE")
+                .ok()
+                .map(|p| PathBuf::from(p).join("Desktop"))
+                .filter(|p| p.exists())
+        })
+    }
+
+    pub fn known_public_desktop() -> Option<PathBuf> {
+        query_known_folder(&FOLDERID_PUBLIC_DESKTOP).or_else(|| {
+            let pub_dir =
+                std::env::var("PUBLIC").unwrap_or_else(|_| r"C:\Users\Public".to_string());
+            let p = PathBuf::from(pub_dir).join("Desktop");
+            p.exists().then_some(p)
+        })
+    }
+
+    pub fn known_downloads_dir() -> Option<PathBuf> {
+        query_known_folder(&FOLDERID_DOWNLOADS).or_else(|| {
+            std::env::var("USERPROFILE")
+                .ok()
+                .map(|p| PathBuf::from(p).join("Downloads"))
+                .filter(|p| p.exists())
+        })
+    }
+
+    /// 查找并缓存当前进程的主窗口 HWND（按当前 PID 精准校验，杜绝误匹配其它窗口）
     pub fn find_window_handle(title: &str) -> Option<isize> {
+        struct SearchState {
+            pid: u32,
+            found: *mut c_void,
+        }
+        unsafe extern "system" fn enum_proc(hwnd: *mut c_void, lparam: isize) -> i32 {
+            let st = &mut *(lparam as *mut SearchState);
+            let mut win_pid = 0u32;
+            GetWindowThreadProcessId(hwnd, &mut win_pid);
+            if win_pid == st.pid && IsWindowVisible(hwnd) != 0 {
+                let mut r = Rect::default();
+                if GetWindowRect(hwnd, &mut r) != 0 && (r.right - r.left) > 200 {
+                    st.found = hwnd;
+                    return 0;
+                }
+            }
+            1
+        }
+
+        let pid = unsafe { GetCurrentProcessId() };
+        let mut st = SearchState {
+            pid,
+            found: std::ptr::null_mut(),
+        };
+        unsafe {
+            let _ = EnumWindows(enum_proc, &mut st as *mut SearchState as isize);
+        }
+        if !st.found.is_null() {
+            return Some(st.found as isize);
+        }
+
+        // 兜底按标题查找
         let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
         let hwnd = unsafe { FindWindowW(std::ptr::null(), wide.as_ptr()) };
         if hwnd.is_null() {
@@ -269,89 +471,80 @@ pub mod win_pos {
         }
     }
 
-    /// 开启 Windows 11 暗色原生 Acrylic 毛玻璃（兼容 Win10 降级）+ 融入主色调的原生标题栏
-    pub fn apply_gemini_frosted_glass(hwnd_val: isize) -> bool {
+    /// 按 Windows 10 / Windows 11 版本自适应应用暗色标题栏与原生 Acrylic 毛玻璃
+    /// - Win11 22H2+ (enable_acrylic=true)：暗色标题栏 + 深靛蓝标题色 + 原生圆角 + 原生无卡顿 Acrylic 毛玻璃
+    /// - Win10 全版本 (1809~22H2) / 软件渲染模式：暗色标题栏（兼容 attr 20 与旧版 Win10 attr 19），
+    ///   不启用会导致 Win10 拖动掉帧的旧版 SetWindowCompositionAttribute(4)，保证 60fps 丝滑
+    pub fn apply_gemini_frosted_glass(hwnd_val: isize, enable_acrylic: bool) -> bool {
         let hwnd = hwnd_val as *mut c_void;
         if hwnd.is_null() {
             return false;
         }
+        let build = windows_build_number();
         unsafe {
-            // DWMWA_USE_IMMERSIVE_DARK_MODE = 20
+            // 暗色标题栏：Win10 20H1+ & Win11 使用 attr 20；Win10 1809/1903/1909 自动回退 attr 19
             let dark_mode: u32 = 1;
-            let _ = DwmSetWindowAttribute(
+            let hr_dark = DwmSetWindowAttribute(
                 hwnd,
                 20,
                 &dark_mode as *const u32 as *const c_void,
                 std::mem::size_of::<u32>() as u32,
             );
+            if hr_dark != 0 {
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    19,
+                    &dark_mode as *const u32 as *const c_void,
+                    std::mem::size_of::<u32>() as u32,
+                );
+            }
 
-            // Windows 11 原生圆角（DWMWA_WINDOW_CORNER_PREFERENCE = 33, DWMWCP_ROUND = 2）
-            let corner_round: u32 = 2;
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                33,
-                &corner_round as *const u32 as *const c_void,
-                std::mem::size_of::<u32>() as u32,
-            );
+            // Windows 11 (build >= 22000) 专属：原生圆角 + 与顶栏融合的深靛蓝标题栏与边框色
+            if build >= 22000 {
+                let corner_round: u32 = 2; // DWMWCP_ROUND
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    33,
+                    &corner_round as *const u32 as *const c_void,
+                    std::mem::size_of::<u32>() as u32,
+                );
 
-            // DWMWA_CAPTION_COLOR = 35（COLORREF 格式 0x00BBGGRR，对应深靛蓝 #161824，与顶部栏自然融合）
-            let caption_color: u32 = 0x0024_1816;
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                35,
-                &caption_color as *const u32 as *const c_void,
-                std::mem::size_of::<u32>() as u32,
-            );
+                // DWMWA_CAPTION_COLOR = 35（COLORREF 0x00BBGGRR = RGB #161824）
+                let caption_color: u32 = 0x0024_1816;
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    35,
+                    &caption_color as *const u32 as *const c_void,
+                    std::mem::size_of::<u32>() as u32,
+                );
 
-            // DWMWA_BORDER_COLOR = 34（柔和深靛蓝描边）
-            let border_color: u32 = 0x0046_322C;
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                34,
-                &border_color as *const u32 as *const c_void,
-                std::mem::size_of::<u32>() as u32,
-            );
+                // DWMWA_BORDER_COLOR = 34
+                let border_color: u32 = 0x0046_322C;
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    34,
+                    &border_color as *const u32 as *const c_void,
+                    std::mem::size_of::<u32>() as u32,
+                );
+            }
 
-            let margins = Margins {
-                cx_left_width: -1,
-                cx_right_width: -1,
-                cy_top_height: -1,
-                cy_bottom_height: -1,
-            };
-            let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+            // 仅在 Win11 22H2+ 且启用透明硬件加速时开启原生 Acrylic，避免 Win10/WARP 拖动卡顿或黑框
+            if enable_acrylic && build >= 22621 {
+                let margins = Margins {
+                    cx_left_width: -1,
+                    cx_right_width: -1,
+                    cy_top_height: -1,
+                    cy_bottom_height: -1,
+                };
+                let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
 
-            let backdrop_acrylic: u32 = 3;
-            let hr = DwmSetWindowAttribute(
-                hwnd,
-                38,
-                &backdrop_acrylic as *const u32 as *const c_void,
-                std::mem::size_of::<u32>() as u32,
-            );
-
-            if hr != 0 {
-                let hmod = GetModuleHandleA(c"user32.dll".as_ptr());
-                if !hmod.is_null() {
-                    let proc = GetProcAddress(hmod, c"SetWindowCompositionAttribute".as_ptr());
-                    if !proc.is_null() {
-                        type SetWcaFn = unsafe extern "system" fn(
-                            *mut c_void,
-                            *mut WindowCompositionAttribData,
-                        ) -> i32;
-                        let func: SetWcaFn = std::mem::transmute(proc);
-                        let mut policy = AccentPolicy {
-                            accent_state: 4,
-                            accent_flags: 2,
-                            gradient_color: 0x7020_1F1E,
-                            animation_id: 0,
-                        };
-                        let mut data = WindowCompositionAttribData {
-                            attrib: 19,
-                            pv_data: &mut policy as *mut AccentPolicy as *mut c_void,
-                            cb_data: std::mem::size_of::<AccentPolicy>(),
-                        };
-                        let _ = func(hwnd, &mut data);
-                    }
-                }
+                let backdrop_acrylic: u32 = 3; // DWMSBT_TRANSIENTWINDOW (Acrylic)
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    38,
+                    &backdrop_acrylic as *const u32 as *const c_void,
+                    std::mem::size_of::<u32>() as u32,
+                );
             }
             true
         }
@@ -507,4 +700,41 @@ pub fn append_version_to_stem(stem: &str, version: Option<&str>) -> String {
         return stem.to_string();
     }
     format!("{}-v{}", stem, ver)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_normalize_version() {
+        assert_eq!(normalize_version_str("7.4.4.0"), Some("7.4.4".to_string()));
+        assert_eq!(normalize_version_str("v2.3.2+abc"), Some("2.3.2".to_string()));
+        assert_eq!(normalize_version_str("0.0.0.0"), None);
+        assert_eq!(normalize_version_str("20261226.1"), None);
+    }
+
+    #[test]
+    fn test_extract_and_append_version() {
+        assert_eq!(
+            extract_version_from_name("BT-Xterm-Setup-0.2.3-x64"),
+            Some("0.2.3".to_string())
+        );
+        assert_eq!(
+            extract_version_from_name("winrarcn-1.5.2sc"),
+            Some("1.5.2".to_string())
+        );
+        assert_eq!(append_version_to_stem("Telegram", Some("7.4.4")), "Telegram-v7.4.4");
+        assert_eq!(
+            append_version_to_stem("Telegram-v7.4.4", Some("7.4.4.0")),
+            "Telegram-v7.4.4"
+        );
+    }
+
+    #[test]
+    fn test_ensure_valid_install_dir_missing_drive() {
+        let (dir, changed) = ensure_valid_install_dir("Q:\\NonExistentDrive\\Apps");
+        assert!(changed);
+        assert!(dir.ends_with("\\Software"));
+    }
 }

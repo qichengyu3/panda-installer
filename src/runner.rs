@@ -171,20 +171,35 @@ fn install_msi(
     let mut cmd = Command::new("msiexec");
     cmd.arg("/i").arg(&item.full_path);
 
-    let mut extra_args = split_args(&item.silent_args);
+    let extra_args = split_args(&item.silent_args);
     let upper_args = item.silent_args.to_ascii_uppercase();
+    let mut msi_dir_raw: Option<String> = None;
     if apply_install_dir
         && !install_dir.trim().is_empty()
         && !upper_args.contains("INSTALLDIR=")
         && !upper_args.contains("TARGETDIR=")
         && !upper_args.contains("APPLICATIONFOLDER=")
     {
-        let target = PathBuf::from(install_dir.trim()).join(&item.name);
-        extra_args.push(format!("INSTALLDIR={}", target.display()));
+        let target = PathBuf::from(install_dir.trim()).join(sanitize_filename(&item.name));
+        // MSI 规范要求属性赋值中的含空格路径仅包裹右侧值：INSTALLDIR="D:\Software\My App"
+        msi_dir_raw = Some(format!("INSTALLDIR=\"{}\"", target.display()));
     }
 
     for a in &extra_args {
         cmd.arg(a);
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(ref raw_dir) = msi_dir_raw {
+        cmd.raw_arg(raw_dir);
+    }
+    #[cfg(not(target_os = "windows"))]
+    if let Some(ref raw_dir) = msi_dir_raw {
+        cmd.arg(raw_dir);
+    }
+
+    let mut display_parts = extra_args.clone();
+    if let Some(ref raw_dir) = msi_dir_raw {
+        display_parts.push(raw_dir.clone());
     }
 
     send_log(
@@ -193,7 +208,7 @@ fn install_msi(
         format!(
             "执行命令: msiexec /i \"{}\" {}",
             item.full_path.display(),
-            extra_args.join(" ")
+            display_parts.join(" ")
         ),
     );
 
@@ -220,16 +235,18 @@ fn install_exe(
     log_path: &Path,
 ) -> InstallOutcome {
     let mut cmd = Command::new(&item.full_path);
-    let mut extra_args = split_args(&item.silent_args);
+    let extra_args = split_args(&item.silent_args);
     let upper_args = item.silent_args.to_ascii_uppercase();
+    let mut inno_dir_raw: Option<String> = None;
     let mut nsis_dir_raw: Option<String> = None;
 
     // 按安装引擎自动拼接安装目录参数（仅当用户未在静默参数中手动指定时）
     if apply_install_dir && !install_dir.trim().is_empty() && !item.silent_args.trim().is_empty() {
-        let target = PathBuf::from(install_dir.trim()).join(&item.name);
+        let target = PathBuf::from(install_dir.trim()).join(sanitize_filename(&item.name));
         match item.kind {
             InstallerKind::InnoSetup if !upper_args.contains("/DIR=") => {
-                extra_args.push(format!("/DIR={}", target.display()));
+                // Inno Setup 官方语法：/DIR="D:\Software\App Name"
+                inno_dir_raw = Some(format!("/DIR=\"{}\"", target.display()));
             }
             InstallerKind::Nsis if !upper_args.contains("/D=") => {
                 // NSIS 规定 /D= 必须在命令行最后，且不能带引号
@@ -243,21 +260,41 @@ fn install_exe(
         cmd.arg(a);
     }
     #[cfg(target_os = "windows")]
-    if let Some(ref raw_d) = nsis_dir_raw {
-        cmd.raw_arg(raw_d);
+    {
+        if let Some(ref raw_inno) = inno_dir_raw {
+            cmd.raw_arg(raw_inno);
+        }
+        if let Some(ref raw_d) = nsis_dir_raw {
+            cmd.raw_arg(raw_d);
+        }
     }
     #[cfg(not(target_os = "windows"))]
-    if let Some(ref raw_d) = nsis_dir_raw {
-        cmd.arg(raw_d);
+    {
+        if let Some(ref raw_inno) = inno_dir_raw {
+            cmd.arg(raw_inno);
+        }
+        if let Some(ref raw_d) = nsis_dir_raw {
+            cmd.arg(raw_d);
+        }
     }
 
-    let mut full_args_display = extra_args.join(" ");
-    if let Some(ref raw_d) = nsis_dir_raw {
-        if !full_args_display.is_empty() {
-            full_args_display.push(' ');
-        }
-        full_args_display.push_str(raw_d);
+    let mut full_args_parts: Vec<String> = extra_args
+        .iter()
+        .map(|a| {
+            if a.contains(' ') && !a.starts_with('"') {
+                format!("\"{}\"", a)
+            } else {
+                a.clone()
+            }
+        })
+        .collect();
+    if let Some(ref raw_inno) = inno_dir_raw {
+        full_args_parts.push(raw_inno.clone());
     }
+    if let Some(ref raw_d) = nsis_dir_raw {
+        full_args_parts.push(raw_d.clone());
+    }
+    let full_args_display = full_args_parts.join(" ");
 
     send_log(
         tx,
@@ -407,6 +444,16 @@ fn install_zip(
             if let Some(parent) = out_path.parent() {
                 let _ = fs::create_dir_all(parent);
             }
+            // 覆盖解压时，若 Windows 目标旧文件带 FILE_ATTRIBUTE_READONLY 只读属性先解除，避免 os error 5
+            #[cfg(target_os = "windows")]
+            if let Ok(meta) = fs::metadata(&out_path) {
+                let mut perms = meta.permissions();
+                if perms.readonly() {
+                    #[allow(clippy::permissions_set_readonly_false)]
+                    perms.set_readonly(false);
+                    let _ = fs::set_permissions(&out_path, perms);
+                }
+            }
             let mut out_file = match File::create(&out_path) {
                 Ok(f) => f,
                 Err(e) => return InstallOutcome::Failed(format!("写入文件失败: {}", e)),
@@ -515,7 +562,8 @@ fn pick_best_exe(target_dir: &Path, app_name: &str, candidates: &[PathBuf]) -> O
 }
 
 fn create_desktop_shortcut(name: &str, target_exe: &Path) -> Result<(), String> {
-    let safe_name = name.replace('\'', "''");
+    let clean_name = sanitize_filename(name);
+    let safe_name = clean_name.replace('\'', "''");
     let safe_target = target_exe.display().to_string().replace('\'', "''");
     let work_dir = target_exe
         .parent()
@@ -578,4 +626,18 @@ fn send_log(tx: &Sender<WorkerEvent>, log_path: &Path, msg: String) {
         let _ = writeln!(f, "{}", line);
     }
     let _ = tx.send(WorkerEvent::Log(line));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_split_args_with_quotes() {
+        let args = split_args(r#"/VERYSILENT /DIR="D:\My Apps\App One" /NORESTART"#);
+        assert_eq!(
+            args,
+            vec!["/VERYSILENT", r"/DIR=D:\My Apps\App One", "/NORESTART"]
+        );
+    }
 }
