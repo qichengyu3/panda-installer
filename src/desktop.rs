@@ -844,7 +844,9 @@ fn pack_single_exe_to_zip(
     let out_file = File::create(dest_zip).map_err(|e| format!("创建 ZIP 失败: {}", e))?;
     let buffered = BufWriter::with_capacity(1024 * 1024, out_file);
     let mut zip_writer = zip::ZipWriter::new(buffered);
-    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    let options = SimpleFileOptions::default()
+        .compression_method(CompressionMethod::Deflated)
+        .large_file(true);
 
     // 写入入口标记
     zip_writer
@@ -932,10 +934,13 @@ fn pack_dir_to_zip(
     let buffered_out = BufWriter::with_capacity(4 * 1024 * 1024, out_file);
     let mut zip_writer = zip::ZipWriter::new(buffered_out);
 
-    let store_opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    let store_opts = SimpleFileOptions::default()
+        .compression_method(CompressionMethod::Stored)
+        .large_file(true);
     let deflate_opts = SimpleFileOptions::default()
         .compression_method(CompressionMethod::Deflated)
-        .compression_level(Some(6));
+        .compression_level(Some(6))
+        .large_file(true);
 
     // 写入主程序入口相对路径标记，方便重装解压时 100% 精准建桌面快捷方式
     zip_writer

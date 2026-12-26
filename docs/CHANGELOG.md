@@ -4,6 +4,12 @@
 
 ---
 
+## v1.0.8（启用 ZIP64 大文件支持）
+
+- **修复 >4 GB 大包写入报错 `Large file option has not been set`（`src/desktop.rs`）**：为 `pack_dir_to_zip` 与 `pack_single_exe_to_zip` 的 `SimpleFileOptions` 启用 `.large_file(true)`（ZIP64 格式），解决打包含超大镜像/组件（如腾讯应用宝等 >4 GB 目录）时的 ZIP32 4 GB 上限报错。
+
+---
+
 ## v1.0.7（主列表与桌面提取同名软件自动去重）
 
 - **统一规范名去重算法（`src/model.rs` `canonical_dedup_key`）**：自动剥离版本号、`x64`/`win`/`windows`/`setup`/`desktop`/`portable`/`免安装版` 及 `(1)`/`(64bit)` 等修饰词，保留 `Dev`/`Beta`/`Pro` 等产品变体线（避免误合并 Edge 与 Edge Dev）。
