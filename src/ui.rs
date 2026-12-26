@@ -908,28 +908,8 @@ impl InstallerApp {
                 }
             });
 
-            // 最右侧：轻量文字快捷操作 + 缩放
+            // 最右侧：轻量文字快捷操作
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if subtle_icon_btn(ui, "+").on_hover_text("放大界面").clicked() {
-                    self.ui_zoom = (self.ui_zoom + 0.08).min(1.25);
-                }
-                if subtle_icon_btn(ui, &format!("{}%", (self.ui_zoom * 100.0).round() as i32))
-                    .on_hover_text("点击重置 100% 缩放")
-                    .clicked()
-                {
-                    self.ui_zoom = 1.0;
-                    self.preferred_logical_size = [1100.0, 730.0];
-                    ui.ctx()
-                        .send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(
-                            1100.0, 730.0,
-                        )));
-                }
-                if subtle_icon_btn(ui, "-").on_hover_text("缩小界面").clicked() {
-                    self.ui_zoom = (self.ui_zoom - 0.08).max(0.70);
-                }
-
-                ui.add_space(8.0);
-
                 ui.add_enabled_ui(!is_busy, |ui| {
                     if self.active_tab == ActiveTab::InstallList
                         && subtle_text_btn(ui, "保存").clicked()
@@ -2155,14 +2135,6 @@ fn top_soft_action(ui: &mut egui::Ui, label: &str) -> egui::Response {
 fn subtle_text_btn(ui: &mut egui::Ui, label: &str) -> egui::Response {
     let btn = egui::Button::new(RichText::new(label).size(12.0).color(UI_SLATE))
         .fill(Color32::TRANSPARENT)
-        .stroke(Stroke::NONE)
-        .corner_radius(CornerRadius::same(6));
-    ui.add(btn)
-}
-
-fn subtle_icon_btn(ui: &mut egui::Ui, label: &str) -> egui::Response {
-    let btn = egui::Button::new(RichText::new(label).size(11.5).color(UI_SLATE))
-        .fill(UI_SURFACE_SUBTLE)
         .stroke(Stroke::NONE)
         .corner_radius(CornerRadius::same(6));
     ui.add(btn)
