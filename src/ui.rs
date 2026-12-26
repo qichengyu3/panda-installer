@@ -30,7 +30,8 @@ const UI_BORDER: Color32 = Color32::from_rgb(228, 231, 240); // 极细描边 #E4
 const UI_TRACK: Color32 = Color32::from_rgb(232, 235, 244); // 进度条底轨 #E8EBF4
 const UI_INK: Color32 = Color32::from_rgb(29, 32, 42); // #1D202A 主标题与深墨字
 const UI_SLATE: Color32 = Color32::from_rgb(78, 84, 98); // #4E5462 次级正文
-const UI_MUTED: Color32 = Color32::from_rgb(160, 166, 180); // #A0A6B4 说明/占位文字
+const UI_MUTED: Color32 = Color32::from_rgb(112, 120, 138); // #70788A 清晰柔和的次级说明文字
+const UI_ACTIVE_ROW_BG: Color32 = Color32::from_rgb(239, 246, 255); // #EFF6FF 运行中行卡清爽浅蓝底
 const UI_BLUE: Color32 = Color32::from_rgb(96, 165, 250); // #60A5FA 清爽浅蓝色主色
 const UI_BLUE_HOVER: Color32 = Color32::from_rgb(59, 130, 246); // #3B82F6 浅蓝悬停加深
 const UI_BLUE_SOFT: Color32 = Color32::from_rgb(236, 244, 255); // #ECF4FF 浅蓝徽章底
@@ -1509,36 +1510,41 @@ impl InstallerApp {
                     let is_failed = matches!(item.status, InstallStatus::Failed(_));
 
                     let (row_bg, row_stroke, row_shadow) = if is_active_blue {
-                        (UI_BLUE, Stroke::NONE, royal_blue_shadow())
+                        (
+                            UI_ACTIVE_ROW_BG,
+                            Stroke::new(1.5_f32, UI_BLUE),
+                            Shadow {
+                                offset: [0, 4],
+                                blur: 14,
+                                spread: 0,
+                                color: Color32::from_rgba_unmultiplied(96, 165, 250, 52),
+                            },
+                        )
                     } else if is_failed {
                         (
                             UI_CORAL_SOFT,
-                            Stroke::new(1.0_f32, Color32::from_rgb(252, 202, 202)),
+                            Stroke::new(1.0_f32, UI_CORAL_BORDER),
                             Shadow::NONE,
                         )
                     } else if item.selected {
                         (
                             UI_SELECTED_BG,
-                            Stroke::new(1.0_f32, Color32::from_rgb(218, 231, 255)),
+                            Stroke::new(1.0_f32, Color32::from_rgb(214, 229, 255)),
                             Shadow::NONE,
                         )
                     } else {
                         (UI_WHITE, Stroke::NONE, Shadow::NONE)
                     };
 
-                    let title_col = if is_active_blue { UI_WHITE } else { UI_INK };
-                    let meta_col = if is_active_blue {
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 210)
-                    } else {
-                        UI_MUTED
-                    };
+                    let title_col = UI_INK;
+                    let meta_col = if is_active_blue { UI_SLATE } else { UI_MUTED };
 
-                    egui::Frame::NONE
+                    let card_resp = egui::Frame::NONE
                         .fill(row_bg)
                         .corner_radius(CornerRadius::same(10))
                         .stroke(row_stroke)
                         .shadow(row_shadow)
-                        .inner_margin(Margin::symmetric(14, 11))
+                        .inner_margin(Margin::symmetric(14, 10))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.add_enabled(
@@ -1547,7 +1553,7 @@ impl InstallerApp {
                                 );
                                 ui.add_space(4.0);
 
-                                // 圆角类型缩略图标（参考右侧列表的圆角小缩略图视觉锚点）
+                                // 圆角类型缩略图标（运行中转为实心浅蓝白字高亮，绝不发青发糊）
                                 kind_thumb_badge(ui, &item.kind, is_active_blue);
                                 ui.add_space(8.0);
 
@@ -1566,11 +1572,7 @@ impl InstallerApp {
                                                 RichText::new(format!("v{}", ver))
                                                     .monospace()
                                                     .size(11.5)
-                                                    .color(if is_active_blue {
-                                                        Color32::WHITE
-                                                    } else {
-                                                        UI_BLUE
-                                                    }),
+                                                    .color(UI_BLUE_TEXT),
                                             );
                                         }
                                         if item.installed_locally && !is_active_blue {
@@ -1665,23 +1667,7 @@ impl InstallerApp {
                                             }
                                             InstallStatus::Installing => {
                                                 if let Some(ref handle) = self.worker {
-                                                    let skip_btn = egui::Button::new(
-                                                        RichText::new("跳过")
-                                                            .size(11.0)
-                                                            .color(UI_WHITE),
-                                                    )
-                                                    .fill(Color32::from_rgba_unmultiplied(
-                                                        255, 255, 255, 36,
-                                                    ))
-                                                    .stroke(Stroke::new(
-                                                        1.0_f32,
-                                                        Color32::from_rgba_unmultiplied(
-                                                            255, 255, 255, 110,
-                                                        ),
-                                                    ))
-                                                    .corner_radius(CornerRadius::same(99));
-                                                    if ui
-                                                        .add(skip_btn)
+                                                    if inline_coral_pill_btn(ui, "跳过")
                                                         .on_hover_text("仅跳过此项，不影响其它并发解压任务")
                                                         .clicked()
                                                     {
@@ -1691,15 +1677,9 @@ impl InstallerApp {
                                                             set.insert(item.rel_path.clone());
                                                         }
                                                     }
+                                                    ui.add_space(6.0);
                                                 }
-                                                soft_badge(
-                                                    ui,
-                                                    "安装中",
-                                                    Color32::from_rgba_unmultiplied(
-                                                        255, 255, 255, 45,
-                                                    ),
-                                                    UI_WHITE,
-                                                );
+                                                soft_badge(ui, "安装中", UI_BLUE, UI_WHITE);
                                             }
                                             InstallStatus::Success => {
                                                 soft_badge(ui, "已完成", UI_BLUE_SOFT, UI_BLUE_TEXT);
@@ -1715,52 +1695,87 @@ impl InstallerApp {
 
                                         ui.add_space(12.0);
 
-                                        // 极简白底细线静默参数输入槽
-                                        let input_bg = if is_active_blue {
-                                            Color32::from_rgba_unmultiplied(255, 255, 255, 34)
-                                        } else {
-                                            UI_WHITE
-                                        };
-                                        let input_stroke = if is_active_blue {
-                                            Stroke::NONE
+                                        // 固定 26px 纤细纯白圆角静默参数槽（杜绝被行高撑胖或禁用发灰发青）
+                                        let slot_stroke = if is_active_blue {
+                                            Stroke::new(1.0_f32, Color32::from_rgb(191, 219, 254))
                                         } else {
                                             Stroke::new(1.0_f32, UI_BORDER)
                                         };
-                                        egui::Frame::NONE
-                                            .fill(input_bg)
-                                            .corner_radius(CornerRadius::same(99))
-                                            .stroke(input_stroke)
-                                            .inner_margin(Margin::symmetric(10, 3))
-                                            .show(ui, |ui| {
-                                                ui.add_enabled(
-                                                    !is_busy,
-                                                    egui::TextEdit::singleline(
-                                                        &mut item.silent_args,
-                                                    )
-                                                    .frame(false)
-                                                    .text_color(if is_active_blue {
-                                                        UI_WHITE
-                                                    } else {
-                                                        UI_SLATE
-                                                    })
-                                                    .hint_text(
-                                                        RichText::new("静默参数（留空=手动）")
-                                                            .color(if is_active_blue {
-                                                                Color32::from_rgba_unmultiplied(
-                                                                    255, 255, 255, 175,
+                                        if is_busy {
+                                            let (slot_rect, _) = ui.allocate_exact_size(
+                                                Vec2::new(148.0, 26.0),
+                                                egui::Sense::hover(),
+                                            );
+                                            ui.painter().rect_filled(
+                                                slot_rect,
+                                                CornerRadius::same(99),
+                                                UI_WHITE,
+                                            );
+                                            ui.painter().rect_stroke(
+                                                slot_rect,
+                                                CornerRadius::same(99),
+                                                slot_stroke,
+                                                egui::StrokeKind::Inside,
+                                            );
+                                            let (disp, col) = if item.silent_args.trim().is_empty() {
+                                                ("静默参数（留空=手动）", UI_MUTED)
+                                            } else {
+                                                (item.silent_args.as_str(), UI_INK)
+                                            };
+                                            let clipped = ui
+                                                .painter()
+                                                .with_clip_rect(slot_rect.shrink2(Vec2::new(10.0, 2.0)));
+                                            clipped.text(
+                                                egui::pos2(slot_rect.min.x + 11.0, slot_rect.center().y),
+                                                egui::Align2::LEFT_CENTER,
+                                                disp,
+                                                egui::FontId::monospace(11.0),
+                                                col,
+                                            );
+                                        } else {
+                                            ui.allocate_ui_with_layout(
+                                                Vec2::new(148.0, 26.0),
+                                                egui::Layout::left_to_right(egui::Align::Center),
+                                                |ui| {
+                                                    egui::Frame::NONE
+                                                        .fill(UI_WHITE)
+                                                        .corner_radius(CornerRadius::same(99))
+                                                        .stroke(slot_stroke)
+                                                        .inner_margin(Margin::symmetric(10, 4))
+                                                        .show(ui, |ui| {
+                                                            ui.add(
+                                                                egui::TextEdit::singleline(
+                                                                    &mut item.silent_args,
                                                                 )
-                                                            } else {
-                                                                UI_MUTED
-                                                            }),
-                                                    )
-                                                    .font(egui::FontId::monospace(11.0))
-                                                    .desired_width(132.0),
-                                                );
-                                            });
+                                                                .frame(false)
+                                                                .text_color(UI_SLATE)
+                                                                .hint_text(
+                                                                    RichText::new(
+                                                                        "静默参数（留空=手动）",
+                                                                    )
+                                                                    .color(UI_MUTED),
+                                                                )
+                                                                .font(egui::FontId::monospace(11.0))
+                                                                .desired_width(126.0),
+                                                            );
+                                                        });
+                                                },
+                                            );
+                                        }
                                     },
                                 );
                             });
                         });
+
+                    if is_active_blue {
+                        let r = card_resp.response.rect;
+                        let accent = egui::Rect::from_min_max(
+                            egui::pos2(r.min.x + 2.0, r.min.y + 8.0),
+                            egui::pos2(r.min.x + 5.5, r.max.y - 8.0),
+                        );
+                        ui.painter()
+                            .rect_filled(accent, CornerRadius::same(99), UI_BLUE_HOVER);
+                    }
 
                     // 极淡行间呼吸缝隙与微弱底线（未选中且非蓝卡时）
                     if !is_active_blue && !item.selected && !is_failed {
@@ -1871,29 +1886,34 @@ impl InstallerApp {
                     let is_failed = matches!(item.status, ExtractStatus::Failed(_));
 
                     let (row_bg, row_stroke, row_shadow) = if is_active_blue {
-                        (UI_BLUE, Stroke::NONE, royal_blue_shadow())
+                        (
+                            UI_ACTIVE_ROW_BG,
+                            Stroke::new(1.5_f32, UI_BLUE),
+                            Shadow {
+                                offset: [0, 4],
+                                blur: 14,
+                                spread: 0,
+                                color: Color32::from_rgba_unmultiplied(96, 165, 250, 52),
+                            },
+                        )
                     } else if is_failed {
                         (
                             UI_CORAL_SOFT,
-                            Stroke::new(1.0_f32, Color32::from_rgb(252, 202, 202)),
+                            Stroke::new(1.0_f32, UI_CORAL_BORDER),
                             Shadow::NONE,
                         )
                     } else if item.selected {
                         (
                             UI_SELECTED_BG,
-                            Stroke::new(1.0_f32, Color32::from_rgb(218, 231, 255)),
+                            Stroke::new(1.0_f32, Color32::from_rgb(214, 229, 255)),
                             Shadow::NONE,
                         )
                     } else {
                         (UI_WHITE, Stroke::NONE, Shadow::NONE)
                     };
 
-                    let title_col = if is_active_blue { UI_WHITE } else { UI_INK };
-                    let meta_col = if is_active_blue {
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 210)
-                    } else {
-                        UI_MUTED
-                    };
+                    let title_col = UI_INK;
+                    let meta_col = if is_active_blue { UI_SLATE } else { UI_MUTED };
 
                     let hover_detail = match &item.kind {
                         DesktopSourceKind::ShortcutAppDir { app_dir, .. } => format!(
@@ -1909,12 +1929,12 @@ impl InstallerApp {
                         ),
                     };
 
-                    egui::Frame::NONE
+                    let card_resp = egui::Frame::NONE
                         .fill(row_bg)
                         .corner_radius(CornerRadius::same(10))
                         .stroke(row_stroke)
                         .shadow(row_shadow)
-                        .inner_margin(Margin::symmetric(14, 11))
+                        .inner_margin(Margin::symmetric(14, 10))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.add_enabled(
@@ -1930,7 +1950,7 @@ impl InstallerApp {
                                         } else {
                                             "LNK"
                                         },
-                                        Color32::from_rgba_unmultiplied(255, 255, 255, 45),
+                                        UI_BLUE,
                                         UI_WHITE,
                                     )
                                 } else if item.kind.is_direct_installer() {
@@ -1956,11 +1976,7 @@ impl InstallerApp {
                                                 RichText::new(format!("v{}", ver))
                                                     .monospace()
                                                     .size(11.5)
-                                                    .color(if is_active_blue {
-                                                        UI_WHITE
-                                                    } else {
-                                                        UI_BLUE
-                                                    }),
+                                                    .color(UI_BLUE_TEXT),
                                             );
                                         }
                                     });
@@ -1984,11 +2000,7 @@ impl InstallerApp {
                                             ui.label(
                                                 RichText::new(format!("· {}", warn))
                                                     .size(11.5)
-                                                    .color(if is_active_blue {
-                                                        Color32::from_rgb(255, 228, 232)
-                                                    } else {
-                                                        UI_CORAL_TEXT
-                                                    }),
+                                                    .color(UI_CORAL_TEXT),
                                             );
                                         }
                                     });
@@ -1999,7 +2011,7 @@ impl InstallerApp {
                                             RichText::new(format!("失败原因：{}", err))
                                                 .size(11.5)
                                                 .strong()
-                                                .color(UI_CORAL),
+                                                .color(UI_CORAL_TEXT),
                                         );
                                     }
                                 });
@@ -2014,14 +2026,7 @@ impl InstallerApp {
                                             soft_badge(ui, "已有", UI_CORAL_SOFT, UI_CORAL_TEXT);
                                         }
                                         ExtractStatus::Extracting => {
-                                            soft_badge(
-                                                ui,
-                                                "提取中",
-                                                Color32::from_rgba_unmultiplied(
-                                                    255, 255, 255, 45,
-                                                ),
-                                                UI_WHITE,
-                                            );
+                                            soft_badge(ui, "提取中", UI_BLUE, UI_WHITE);
                                         }
                                         ExtractStatus::Done => {
                                             soft_badge(ui, "已提取", UI_BLUE_SOFT, UI_BLUE_TEXT);
@@ -2037,6 +2042,16 @@ impl InstallerApp {
                                 );
                             });
                         });
+
+                    if is_active_blue {
+                        let r = card_resp.response.rect;
+                        let accent = egui::Rect::from_min_max(
+                            egui::pos2(r.min.x + 2.0, r.min.y + 8.0),
+                            egui::pos2(r.min.x + 5.5, r.max.y - 8.0),
+                        );
+                        ui.painter()
+                            .rect_filled(accent, CornerRadius::same(99), UI_BLUE_HOVER);
+                    }
 
                     if !is_active_blue && !item.selected && !is_failed {
                         let rect = ui.available_rect_before_wrap();
@@ -3387,14 +3402,14 @@ fn danger_btn(ui: &mut egui::Ui, label: &str) -> egui::Response {
     ui.add(btn)
 }
 
-fn kind_thumb_badge(ui: &mut egui::Ui, kind: &InstallerKind, on_blue: bool) {
-    let (code, bg, fg) = if on_blue {
+fn kind_thumb_badge(ui: &mut egui::Ui, kind: &InstallerKind, is_active: bool) {
+    let (code, bg, fg) = if is_active {
         let label = match kind {
             InstallerKind::ZipPortable => "ZIP",
             InstallerKind::Msi => "MSI",
             _ => "EXE",
         };
-        (label, Color32::from_rgba_unmultiplied(255, 255, 255, 45), UI_WHITE)
+        (label, UI_BLUE, UI_WHITE)
     } else {
         match kind {
             InstallerKind::ZipPortable => ("ZIP", UI_BLUE_SOFT, UI_BLUE_TEXT),
@@ -3407,7 +3422,7 @@ fn kind_thumb_badge(ui: &mut egui::Ui, kind: &InstallerKind, on_blue: bool) {
 }
 
 fn mini_thumb(ui: &mut egui::Ui, text: &str, bg: Color32, fg: Color32) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(36.0, 26.0), egui::Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(36.0, 24.0), egui::Sense::hover());
     ui.painter().rect_filled(rect, CornerRadius::same(6), bg);
     ui.painter().text(
         rect.center(),
@@ -3418,15 +3433,51 @@ fn mini_thumb(ui: &mut egui::Ui, text: &str, bg: Color32, fg: Color32) {
     );
 }
 
+/// 固定 22px 精致胶囊状态标签（直接绘制，绝不会被多行列表的交叉轴高度拉伸成臃肿大气泡）
 fn soft_badge(ui: &mut egui::Ui, text: &str, bg: Color32, fg: Color32) -> egui::Response {
-    egui::Frame::NONE
-        .fill(bg)
-        .corner_radius(CornerRadius::same(99))
-        .inner_margin(Margin::symmetric(9, 2))
-        .show(ui, |ui| {
-            ui.label(RichText::new(text).size(11.0).strong().color(fg))
-        })
-        .response
+    let font = egui::FontId::proportional(11.0);
+    let galley = ui.painter().layout_no_wrap(text.to_string(), font.clone(), fg);
+    let desired = Vec2::new((galley.size().x + 18.0).max(46.0), 22.0);
+    let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::hover());
+    ui.painter().rect_filled(rect, CornerRadius::same(99), bg);
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        text,
+        font,
+        fg,
+    );
+    resp
+}
+
+/// 固定 22px 浅红描边行内小操作胶囊按钮（用于运行中单行精准「跳过」）
+fn inline_coral_pill_btn(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    let font = egui::FontId::proportional(11.0);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), font.clone(), UI_CORAL_TEXT);
+    let desired = Vec2::new((galley.size().x + 18.0).max(46.0), 22.0);
+    let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::click());
+    let (bg, fg, stroke_col) = if resp.hovered() {
+        (UI_CORAL, UI_WHITE, UI_CORAL)
+    } else {
+        (UI_CORAL_SOFT, UI_CORAL_TEXT, UI_CORAL_BORDER)
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(99), bg);
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(99),
+        Stroke::new(1.0_f32, stroke_col),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        text,
+        font,
+        fg,
+    );
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// 极简音乐播放器风格时间轴进度条（细轨 + 皇室蓝填充 + 圆形指示点 + 清晰进度文字）
