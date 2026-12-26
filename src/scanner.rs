@@ -262,6 +262,7 @@ fn find_shallow_exe(dir: &Path) -> Option<PathBuf> {
         return None;
     };
     let mut fallback = None;
+    let mut subdirs = Vec::new();
     for entry in rd.flatten() {
         let p = entry.path();
         if p.is_file()
@@ -280,6 +281,38 @@ fn find_shallow_exe(dir: &Path) -> Option<PathBuf> {
             }
             if fallback.is_none() {
                 fallback = Some(p);
+            }
+        } else if p.is_dir() && subdirs.len() < 16 {
+            subdirs.push(p);
+        }
+    }
+    if fallback.is_some() {
+        return fallback;
+    }
+    // 兼容一层子目录内含主程序（如 bin/app.exe），但不递归整棵目录树
+    for sub in subdirs {
+        let Ok(sub_rd) = fs::read_dir(&sub) else {
+            continue;
+        };
+        for entry in sub_rd.flatten() {
+            let p = entry.path();
+            if p.is_file()
+                && p.extension()
+                    .and_then(|s| s.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("exe"))
+                    .unwrap_or(false)
+            {
+                let low = p
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default()
+                    .to_lowercase();
+                if !low.contains("unins") && !low.contains("update") && !low.contains("crash") {
+                    return Some(p);
+                }
+                if fallback.is_none() {
+                    fallback = Some(p);
+                }
             }
         }
     }
@@ -451,7 +484,7 @@ fn collect_installed_index(install_dir: &str) -> InstalledIndex {
         win32_native::collect_app_paths(&mut index.app_paths);
     }
 
-    // 2. 目标安装目录中已存在的子目录（跳过安全覆盖产生的 .bak_ 备份目录，防止污染已装检测）
+    // 2. 目标安装目录中已存在的子目录（跳过安全覆盖产生的 .bak_ 备份目录，且要求至少包含一个 .exe 才算已装软件，防止普通资料目录误判）
     let target_root = Path::new(install_dir.trim());
     if target_root.is_dir() {
         if let Ok(rd) = fs::read_dir(target_root) {
@@ -461,32 +494,29 @@ fn collect_installed_index(install_dir: &str) -> InstalledIndex {
                         if n.contains(".bak_") {
                             continue;
                         }
-                        let non_empty = fs::read_dir(e.path())
-                            .ok()
-                            .and_then(|mut it| it.next())
-                            .is_some();
-                        if non_empty {
-                            let ver = extract_version_from_name(n).or_else(|| {
-                                #[cfg(target_os = "windows")]
-                                {
-                                    find_shallow_exe(&e.path())
-                                        .and_then(|p| win32_native::get_file_version(&p))
-                                }
-                                #[cfg(not(target_os = "windows"))]
-                                {
-                                    None
-                                }
-                            });
-                            index.records.push(InstalledRecord {
-                                display_name: n.to_string(),
-                                display_name_lower: n.to_lowercase(),
-                                display_version: ver,
-                                install_location_lower: Some(
-                                    e.path().display().to_string().to_lowercase(),
-                                ),
-                                source_kind: "安装目录",
-                            });
-                        }
+                        let Some(exe_path) = find_shallow_exe(&e.path()) else {
+                            continue;
+                        };
+                        let ver = extract_version_from_name(n).or_else(|| {
+                            #[cfg(target_os = "windows")]
+                            {
+                                win32_native::get_file_version(&exe_path)
+                            }
+                            #[cfg(not(target_os = "windows"))]
+                            {
+                                let _ = &exe_path;
+                                None
+                            }
+                        });
+                        index.records.push(InstalledRecord {
+                            display_name: n.to_string(),
+                            display_name_lower: n.to_lowercase(),
+                            display_version: ver,
+                            install_location_lower: Some(
+                                e.path().display().to_string().to_lowercase(),
+                            ),
+                            source_kind: "安装目录",
+                        });
                     }
                 }
             }
@@ -1101,37 +1131,29 @@ pub fn detect_installer_kind(path: &Path, ext_lower: &str) -> InstallerKind {
         _ => {}
     }
 
-    // 预分配单次 384KB 采样缓冲（前 256KB + 后 128KB），减少磁盘 I/O 与堆重分配
-    const HEAD_CAP: usize = 256 * 1024;
-    const TAIL_CAP: usize = 128 * 1024;
+    // 采样前 2MB + 后 256KB，覆盖大体积安装包中靠后的资源节与引擎签名（如 Inno Setup / NSIS）
+    const HEAD_CAP: usize = 2 * 1024 * 1024;
+    const TAIL_CAP: usize = 256 * 1024;
     let Ok(mut file) = File::open(path) else {
         return InstallerKind::ExeGeneric;
     };
 
     let mut sample = Vec::with_capacity(HEAD_CAP + TAIL_CAP);
-    let mut chunk = vec![0u8; HEAD_CAP];
-    if let Ok(n) = file.read(&mut chunk) {
-        if let Some(slice) = chunk.get(..n) {
-            sample.extend_from_slice(slice);
-        }
-    }
+    let _ = file.by_ref().take(HEAD_CAP as u64).read_to_end(&mut sample);
 
     if let Ok(len) = file.metadata().map(|m| m.len()) {
         if len > HEAD_CAP as u64 {
-            let tail_size = (TAIL_CAP as u64).min(len - HEAD_CAP as u64) as usize;
+            let tail_size = (TAIL_CAP as u64).min(len - HEAD_CAP as u64);
             if file.seek(SeekFrom::End(-(tail_size as i64))).is_ok() {
-                if let Some(tail_buf) = chunk.get_mut(..tail_size) {
-                    if let Ok(n) = file.read(tail_buf) {
-                        if let Some(slice) = tail_buf.get(..n) {
-                            sample.extend_from_slice(slice);
-                        }
-                    }
-                }
+                let _ = file.by_ref().take(tail_size).read_to_end(&mut sample);
             }
         }
     }
 
-    if contains_bytes(&sample, b"Inno Setup") || contains_bytes(&sample, b"InnoSetup") {
+    if contains_bytes(&sample, b"Inno Setup")
+        || contains_bytes(&sample, b"InnoSetup")
+        || contains_bytes(&sample, b"JR.Inno.Setup")
+    {
         InstallerKind::InnoSetup
     } else if contains_bytes(&sample, b"Nullsoft") || contains_bytes(&sample, b"NSIS Error") {
         InstallerKind::Nsis
@@ -1233,6 +1255,59 @@ mod tests {
         enrich_package_versions(&mut items, &install_dir.display().to_string());
         assert_eq!(items[0].version, None);
 
+        // 普通无 .exe 的资料目录不得被误判为已安装软件
+        let data_dir = install_dir.join("DocumentsOnly");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::write(data_dir.join("readme.txt"), b"hello").unwrap();
+        let idx2 = collect_installed_index(&install_dir.display().to_string());
+        assert!(
+            !idx2.records.iter().any(|r| r.display_name == "DocumentsOnly"),
+            "不含 .exe 的资料目录不应被判为已安装软件"
+        );
+
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_detect_installer_kind_large_header_and_jr_inno_setup() {
+        let p = std::env::temp_dir().join("panda-large-inno-test.exe");
+        let mut buf = vec![0u8; 600 * 1024];
+        // 将 JR.Inno.Setup 放在 256KB 之后、2MB 之前，验证扩容采样窗口生效
+        let sig = b"JR.Inno.Setup";
+        buf[400 * 1024..400 * 1024 + sig.len()].copy_from_slice(sig);
+        fs::write(&p, &buf).unwrap();
+        assert_eq!(detect_installer_kind(&p, "exe"), InstallerKind::InnoSetup);
+        let _ = fs::remove_file(&p);
+    }
+
+    #[test]
+    fn test_real_v2rayn_zip_exe_detection() {
+        let zip_path = Path::new(r"packages\桌面提取\v2rayN-Desktop-Setup-x64-7.24.1.zip");
+        if !zip_path.is_file() {
+            return;
+        }
+        let file = File::open(zip_path).unwrap();
+        let mut archive = zip::ZipArchive::new(file).unwrap();
+        let tmp_exe = std::env::temp_dir().join("panda-v2rayn-real-detect-test.exe");
+        let mut extracted = false;
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i).unwrap();
+            if entry.name().to_ascii_lowercase().ends_with(".exe") {
+                let mut out = File::create(&tmp_exe).unwrap();
+                std::io::copy(&mut entry, &mut out).unwrap();
+                extracted = true;
+                break;
+            }
+        }
+        assert!(extracted, "应从 v2rayN zip 中提取出 exe");
+        let kind = detect_installer_kind(&tmp_exe, "exe");
+        eprintln!("[real v2rayN detect] detected kind = {:?}", kind);
+        let _ = fs::remove_file(&tmp_exe);
+        assert_ne!(
+            kind,
+            InstallerKind::ExeGeneric,
+            "扩容后应能识别 v2rayN 83.7MB 安装包的底层引擎（当前结果: {:?}）",
+            kind
+        );
     }
 }

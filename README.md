@@ -13,12 +13,12 @@
 
 | 项目 | 说明 |
 | :--- | :--- |
-| **最新版本** | **`v1.0.0`**（首个正式开源版） |
-| **直接下载** | 👉 **[前往 Releases 下载：熊猫装机盒-v1.0.0.exe](https://github.com/qichengyu3/panda-installer/releases/latest)** |
+| **最新版本** | **`v1.0.2`**（稳定性与引擎识别增强版，详见 [CHANGELOG](./docs/CHANGELOG.md)） |
+| **直接下载** | 👉 **[前往 Releases 下载：熊猫装机盒-v1.0.2.exe](https://github.com/qichengyu3/panda-installer/releases/latest)** |
 | **文件形态** | 单文件便携运行（约 12.6 MB，静态链接 `+crt-static`，开箱即用无需任何运行库） |
 | **适用系统** | Windows 10（1809–22H2）与 Windows 11 全版本（含未装显卡驱动的全新重装系统） |
 
-### 📝 v1.0.0 正式版特性一览
+### 📝 v1.0.2 正式版特性一览
 
 | 模块 | 核心能力 | 实际效果 |
 | :--- | :--- | :--- |
@@ -27,7 +27,7 @@
 | 🧠 **套壳 ZIP 与防覆盖** | 解压前预检 ZIP 目录头识别套壳 `Setup.exe` / `.msi` 并暂存至临时目录安装；绿色包覆盖前原子备份 `.bak_时间戳`；含已装/降级风险项弹出全屏隔离确认框 | 无需拆包保持 `packages/` 整洁；失败/取消自动 100% 回滚，不丢用户旧数据 |
 | 🖥️ **Win10 / 11 深度兼容** | DirectX 12（`wgpu`）+ 系统内置 DX12 WARP 软渲染 + OpenGL（`Glow`）三级自动降级；`PerMonitorV2` 4K/2K/1K 异 DPI 防抖自适应 + 记忆窗口物理位置 | 刚装完未装独显/核显驱动的新系统也能秒开，跨屏拖放不漂移不掉帧 |
 | 📊 **空间预警与排查报告** | 实时显示目标盘剩余空间与不足红标预警；真实探测盘符写权限自动跳过只读盘；失败项行内显示中文原因并自动输出 `reports\install-report-*.txt` | 提前规避磁盘爆满与无权限报错，故障一键打开报告秒定位 |
-| 🛡️ **企业级安全加固** | `.panda-main.txt` 路径穿越拦截、ZIP 软链与解压炸弹双限、PowerShell UTF-16LE `-EncodedCommand` 防注入、绝对路径防 PATH 劫持、词边界防误报 | 通过严格 `clippy -D warnings`（禁用 `unwrap`/`expect`/`panic`）0 警告与 22 项单测 |
+| 🛡️ **企业级安全加固** | `.panda-main.txt` 路径穿越拦截、ZIP 软链与解压炸弹双限、PowerShell UTF-16LE `-EncodedCommand` 防注入、绝对路径防 PATH 劫持、词边界防误报、盘符根自动归一化 | 通过严格 `clippy -D warnings`（禁用 `unwrap`/`expect`/`panic`）0 警告与 30 项单测 |
 
 ---
 
@@ -54,7 +54,7 @@
 
 ```text
 任意目录/
-├── 熊猫装机盒-v1.0.0.exe     # 本软件单文件主程序
+├── 熊猫装机盒-v1.0.2.exe     # 本软件单文件主程序
 ├── packages/                 # 放入你的 .exe / .msi / .zip 安装包（可建子文件夹分类）
 └── apps.toml                 # 可选：更改设置或退出时自动保存，记住自定义静默参数与并发数
 ```

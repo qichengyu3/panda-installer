@@ -50,6 +50,8 @@ pub enum InstallStatus {
     Pending,
     Installing,
     Success,
+    SuccessRebootRequired,
+    SuccessWithWarning(String),
     Failed(String),
     Skipped,
 }
@@ -214,16 +216,31 @@ pub fn default_install_dir() -> String {
     }
 }
 
-/// 校验安装目录是否在本机存在且真正可写；若旧电脑配置指向只读盘/无权限盘/不存在盘，自动回退到首个可写固定盘
+/// 判断路径是否为纯盘符根目录（如 `D:`、`D:\`、`E:/`），防止软件直接铺在盘符根目录
+pub fn normalize_drive_root_dir(raw: &str) -> (String, bool) {
+    let trimmed = raw.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let rest = &trimmed[2..];
+        if rest.is_empty() || rest.chars().all(|c| c == '\\' || c == '/') {
+            let letter = (bytes[0] as char).to_ascii_uppercase();
+            return (format!("{}:\\Software", letter), true);
+        }
+    }
+    (trimmed.to_string(), false)
+}
+
+/// 校验安装目录是否在本机存在且真正可写；若为纯盘符根自动补 `\Software`，若指向只读盘/无权限盘/不存在盘，自动回退到首个可写固定盘
 pub fn ensure_valid_install_dir(raw: &str) -> (String, bool) {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return (default_install_dir(), true);
     }
+    let (normalized, root_fixed) = normalize_drive_root_dir(trimmed);
     #[cfg(target_os = "windows")]
     {
-        let path = std::path::Path::new(trimmed);
-        let bytes = trimmed.as_bytes();
+        let path = std::path::Path::new(&normalized);
+        let bytes = normalized.as_bytes();
         if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
             let root = format!("{}:\\", (bytes[0] as char).to_ascii_uppercase());
             if !std::path::Path::new(&root).exists() || !is_dir_writable(path) {
@@ -231,7 +248,7 @@ pub fn ensure_valid_install_dir(raw: &str) -> (String, bool) {
             }
         }
     }
-    (trimmed.to_string(), false)
+    (normalized, root_fixed)
 }
 
 fn default_true() -> bool {
@@ -281,6 +298,7 @@ impl WindowState {
             || state.phys_y < -16000
             || !state.logical_w.is_finite()
             || !state.logical_h.is_finite()
+            || !state.ui_zoom.is_finite()
             || state.logical_w < 400.0
             || state.logical_h < 300.0
         {
@@ -853,15 +871,41 @@ pub fn extract_version_from_name(name: &str) -> Option<String> {
     None
 }
 
+fn contains_version_boundary(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let bytes = haystack.as_bytes();
+    let mut start = 0usize;
+    while let Some(sub) = haystack.get(start..) {
+        let Some(pos) = sub.find(needle) else {
+            break;
+        };
+        let abs = start + pos;
+        let end = abs + needle.len();
+        let before_ok = abs == 0 || bytes.get(abs - 1).is_none_or(|b| !b.is_ascii_digit());
+        let after_ok = bytes.get(end).is_none_or(|b| !b.is_ascii_digit());
+        if before_ok && after_ok {
+            return true;
+        }
+        let step = haystack
+            .get(abs..)
+            .and_then(|s| s.chars().next())
+            .map_or(1, char::len_utf8);
+        start = abs + step;
+    }
+    false
+}
+
 pub fn stem_contains_version(stem: &str, ver: &str) -> bool {
     let low = stem.to_lowercase();
     let ver_low = ver.to_lowercase();
-    if low.contains(&ver_low) {
+    if contains_version_boundary(&low, &ver_low) {
         return true;
     }
     // 兼容 4 段 vs 3 段（如 stem 里已有 "1.5.2"，ver 是 "1.5.2.0"）
     let short: Vec<&str> = ver_low.split('.').take(3).collect();
-    if short.len() >= 2 && low.contains(&short.join(".")) {
+    if short.len() >= 2 && contains_version_boundary(&low, &short.join(".")) {
         return true;
     }
     false
@@ -930,5 +974,29 @@ mod tests {
         // "hi" -> UTF-16LE [0x68, 0x00, 0x69, 0x00] -> Base64 "aABpAA=="
         assert_eq!(encode_powershell_utf16le_base64("hi"), "aABpAA==");
         assert_eq!(encode_powershell_utf16le_base64(""), "");
+    }
+
+    #[test]
+    fn test_drive_root_normalization_and_version_boundary() {
+        assert_eq!(normalize_drive_root_dir("D:\\"), ("D:\\Software".to_string(), true));
+        assert_eq!(normalize_drive_root_dir("e:"), ("E:\\Software".to_string(), true));
+        assert_eq!(normalize_drive_root_dir("D:\\Software"), ("D:\\Software".to_string(), false));
+
+        // 2.1 不得误匹配 2.10 或 12.1
+        assert!(!stem_contains_version("MyApp-v2.10", "2.1"));
+        assert!(!stem_contains_version("MyApp-v12.1", "2.1"));
+        assert!(stem_contains_version("MyApp-v2.1-x64", "2.1"));
+        assert!(stem_contains_version("winrarcn-1.5.2sc", "1.5.2.0"));
+    }
+
+    #[test]
+    fn test_window_state_rejects_nan_zoom() {
+        let p = std::env::temp_dir().join("panda-winstate-nan-test.toml");
+        let _ = std::fs::write(
+            &p,
+            "phys_x = 100\nphys_y = 100\nlogical_w = 1000.0\nlogical_h = 700.0\nui_zoom = nan\n",
+        );
+        assert!(WindowState::load(&p).is_none());
+        let _ = std::fs::remove_file(&p);
     }
 }

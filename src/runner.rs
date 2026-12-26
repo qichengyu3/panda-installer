@@ -1,31 +1,32 @@
-use crate::desktop::{sanitize_filename, PANDA_MAIN_MARKER};
+mod exe_msi;
+mod report;
+mod shortcut;
+mod zip_engine;
+
+use crate::desktop::sanitize_filename;
 use crate::model::{AppItem, InstallStatus, InstallerKind};
 use chrono::Local;
+use exe_msi::{clean_install_name, install_exe_with_retry, install_msi};
+use report::{explain_exit_code, explain_io_error, write_troubleshooting_report};
+use shortcut::{create_desktop_shortcuts_batch, sanitize_ps_single_quoted};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::fs::{self, File, OpenOptions};
-use std::io::{BufWriter, Read, Write};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Instant;
+use zip_engine::install_zip;
 
-#[cfg(target_os = "windows")]
-use std::os::windows::process::CommandExt;
+#[allow(unused_imports)]
+pub(crate) use zip_engine::{prepare_safe_zip_target, rollback_zip_target};
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// 单个 ZIP 解压安全上限（16 GiB），防范恶意伪造头部的 ZIP 炸弹耗尽磁盘
-const MAX_ZIP_EXTRACT_BYTES: u64 = 16 * 1024 * 1024 * 1024;
-/// 单个条目相对声明大小允许的最大偏差（128 MiB），防范 header 伪报 0 字节
-const MAX_ENTRY_OVERRUN_BYTES: u64 = 128 * 1024 * 1024;
-
 type DirLockTable = Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>;
-
-static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone)]
 pub enum WorkerEvent {
@@ -35,6 +36,7 @@ pub enum WorkerEvent {
         success: usize,
         failed: usize,
         skipped: usize,
+        reboot_items: Vec<String>,
         failed_details: Vec<(String, String)>,
         report_path: Option<PathBuf>,
     },
@@ -64,6 +66,8 @@ struct SharedState {
     success: usize,
     failed: usize,
     skipped: usize,
+    reboot_items: Vec<String>,
+    warning_details: Vec<(String, String)>,
     failed_details: Vec<(String, String)>,
     task_records: Vec<TaskRecord>,
     session_logs: Vec<String>,
@@ -77,6 +81,8 @@ impl SharedState {
             success: 0,
             failed: 0,
             skipped: 0,
+            reboot_items: Vec::new(),
+            warning_details: Vec::new(),
             failed_details: Vec::new(),
             task_records: Vec::new(),
             session_logs: Vec::new(),
@@ -106,7 +112,7 @@ fn is_target_skipped(rel_path: &str, skip_targets: &Arc<Mutex<HashSet<String>>>)
 /// - 通道 A（ZIP 绿色包池）：按 `zip_concurrency`（1~4 线程）并行解压到各自独立目录，互不干扰
 /// - 通道 B（EXE / MSI 串行通道）：严格单线程顺序执行（杜绝 Windows msiexec 1618 全局锁冲突），
 ///   但与 ZIP 解压通道完全并行推进
-/// - 快捷方式批量化：全部 ZIP 解压结束后，仅启动 1 次 PowerShell 批量创建所有桌面 .lnk（省掉十余次冷启动）
+/// - 快捷方式批量化：全部 ZIP 解压结束后，按每批 20 个分批调用 PowerShell 创建桌面 .lnk
 pub fn start_install_queue(
     items: Vec<AppItem>,
     install_dir: String,
@@ -187,7 +193,13 @@ pub fn start_install_queue(
             );
             log_shared(&tx, &log_path, &shared, err_msg.clone());
             for item in zip_items.into_iter().chain(installer_items) {
-                record_outcome(&tx, &log_path, &shared, item, InstallOutcome::Failed(err_msg.clone()));
+                record_outcome(
+                    &tx,
+                    &log_path,
+                    &shared,
+                    item,
+                    InstallOutcome::failed_msg(err_msg.clone()),
+                );
             }
             finish_and_report(
                 &tx,
@@ -338,32 +350,42 @@ pub fn start_install_queue(
                     let pre_space_err: Option<String> = None;
 
                     let outcome = if let Some(space_err) = pre_space_err {
-                        InstallOutcome::Failed(space_err)
+                        InstallOutcome::failed_msg(space_err)
                     } else if item.kind == InstallerKind::Msi {
-                        install_msi(
+                        attach_post_install_warning(
+                            install_msi(
+                                &item,
+                                &dir_e,
+                                apply_install_dir,
+                                my_skip_gen,
+                                &sk_e,
+                                &sk_targets_e,
+                                &st_e,
+                                &tx_e,
+                                &lp_e,
+                                &sh_e,
+                            ),
                             &item,
                             &dir_e,
                             apply_install_dir,
-                            my_skip_gen,
-                            &sk_e,
-                            &sk_targets_e,
-                            &st_e,
-                            &tx_e,
-                            &lp_e,
-                            &sh_e,
                         )
                     } else {
-                        install_exe_with_retry(
+                        attach_post_install_warning(
+                            install_exe_with_retry(
+                                &item,
+                                &dir_e,
+                                apply_install_dir,
+                                my_skip_gen,
+                                &sk_e,
+                                &sk_targets_e,
+                                &st_e,
+                                &tx_e,
+                                &lp_e,
+                                &sh_e,
+                            ),
                             &item,
                             &dir_e,
                             apply_install_dir,
-                            my_skip_gen,
-                            &sk_e,
-                            &sk_targets_e,
-                            &st_e,
-                            &tx_e,
-                            &lp_e,
-                            &sh_e,
                         )
                     };
                     record_outcome(&tx_e, &lp_e, &sh_e, item, outcome);
@@ -417,30 +439,40 @@ pub fn start_install_queue(
                 ),
             );
             let outcome = if run_item.kind == InstallerKind::Msi {
-                install_msi(
+                attach_post_install_warning(
+                    install_msi(
+                        &run_item,
+                        &install_dir,
+                        apply_install_dir,
+                        my_skip_gen,
+                        &skip_flag,
+                        &skip_targets_flag,
+                        &stop_flag,
+                        &tx,
+                        &log_path,
+                        &shared,
+                    ),
                     &run_item,
                     &install_dir,
                     apply_install_dir,
-                    my_skip_gen,
-                    &skip_flag,
-                    &skip_targets_flag,
-                    &stop_flag,
-                    &tx,
-                    &log_path,
-                    &shared,
                 )
             } else {
-                install_exe_with_retry(
+                attach_post_install_warning(
+                    install_exe_with_retry(
+                        &run_item,
+                        &install_dir,
+                        apply_install_dir,
+                        my_skip_gen,
+                        &skip_flag,
+                        &skip_targets_flag,
+                        &stop_flag,
+                        &tx,
+                        &log_path,
+                        &shared,
+                    ),
                     &run_item,
                     &install_dir,
                     apply_install_dir,
-                    my_skip_gen,
-                    &skip_flag,
-                    &skip_targets_flag,
-                    &stop_flag,
-                    &tx,
-                    &log_path,
-                    &shared,
                 )
             };
             // 安装完成后清理临时暂存目录，不留多余安装程序副本
@@ -450,7 +482,7 @@ pub fn start_install_queue(
             record_outcome(&tx, &log_path, &shared, orig, outcome);
         }
 
-        // 一次性批量创建全部 ZIP 桌面快捷方式（将 N 次 PowerShell 冷启动合并为 1 次）
+        // 批量创建全部 ZIP 桌面快捷方式（每批 20 个，避免命令行过长）
         if create_shortcut_for_zip {
             let shortcuts: Vec<(String, PathBuf)> = shared
                 .lock()
@@ -507,15 +539,136 @@ pub fn start_install_queue(
 }
 
 enum InstallOutcome {
-    Success,
+    Success {
+        reboot_required: bool,
+        warning: Option<String>,
+    },
     Skipped,
     Stopped,
-    Failed(String),
+    Failed {
+        code: Option<i32>,
+        msg: String,
+    },
     DeferredInstaller {
         installer_path: PathBuf,
         stage_dir: Option<PathBuf>,
         detected_kind: InstallerKind,
     },
+}
+
+impl InstallOutcome {
+    fn ok() -> Self {
+        Self::Success {
+            reboot_required: false,
+            warning: None,
+        }
+    }
+
+    fn failed_msg(msg: impl Into<String>) -> Self {
+        Self::Failed {
+            code: None,
+            msg: msg.into(),
+        }
+    }
+
+    fn failed_code(code: i32, msg: impl Into<String>) -> Self {
+        Self::Failed {
+            code: Some(code),
+            msg: msg.into(),
+        }
+    }
+}
+
+/// 非阻断式装后核验：仅对 EXE/MSI 成功项做轻量检查，未检测到目标目录或桌面快捷方式时附带警告，绝不改判为失败
+fn attach_post_install_warning(
+    outcome: InstallOutcome,
+    item: &AppItem,
+    install_dir: &str,
+    apply_install_dir: bool,
+) -> InstallOutcome {
+    let InstallOutcome::Success {
+        reboot_required,
+        warning: None,
+    } = outcome
+    else {
+        return outcome;
+    };
+    if !apply_install_dir || install_dir.trim().is_empty() {
+        return InstallOutcome::Success {
+            reboot_required,
+            warning: None,
+        };
+    }
+
+    let root = Path::new(install_dir.trim());
+    let raw_target = root.join(sanitize_filename(&item.name));
+    let clean_target = root.join(sanitize_filename(&clean_install_name(&item.name)));
+    let dir_present = [&raw_target, &clean_target].iter().any(|p| {
+        p.is_dir()
+            && fs::read_dir(p)
+                .ok()
+                .and_then(|mut it| it.next())
+                .is_some()
+    });
+    if dir_present || has_matching_desktop_shortcut(&item.name) {
+        return InstallOutcome::Success {
+            reboot_required,
+            warning: None,
+        };
+    }
+
+    InstallOutcome::Success {
+        reboot_required,
+        warning: Some("未检测到安装结果（安装器可能安装到了默认系统目录或静默参数未生效）".to_string()),
+    }
+}
+
+fn has_matching_desktop_shortcut(app_name: &str) -> bool {
+    let clean_low = clean_install_name(app_name).to_lowercase();
+    let tokens: Vec<&str> = clean_low
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| t.len() >= 3 && !matches!(*t, "setup" | "x64" | "x86" | "win" | "exe" | "desktop"))
+        .collect();
+    if tokens.is_empty() {
+        return false;
+    }
+    let mut desktop_dirs = Vec::new();
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(d) = crate::model::win_pos::known_user_desktop() {
+            desktop_dirs.push(d);
+        }
+        if let Some(d) = crate::model::win_pos::known_public_desktop() {
+            if !desktop_dirs.contains(&d) {
+                desktop_dirs.push(d);
+            }
+        }
+    }
+    for dir in desktop_dirs {
+        let Ok(rd) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            let is_lnk = p
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|e| e.eq_ignore_ascii_case("lnk"))
+                .unwrap_or(false);
+            if !is_lnk {
+                continue;
+            }
+            let stem = p
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default()
+                .to_lowercase();
+            if tokens.iter().any(|t| stem.contains(t)) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn record_outcome(
@@ -526,22 +679,57 @@ fn record_outcome(
     outcome: InstallOutcome,
 ) {
     match outcome {
-        InstallOutcome::Success => {
+        InstallOutcome::Success {
+            reboot_required,
+            warning,
+        } => {
+            let (outcome_label, reason_note, log_line, ui_status) = if reboot_required {
+                let note = match warning.as_deref() {
+                    Some(w) => format!("需重启系统生效；{}", w),
+                    None => "需重启系统生效 (退出码 3010/1641)".to_string(),
+                };
+                (
+                    "成功(需重启)".to_string(),
+                    Some(note.clone()),
+                    format!("[{}] 安装成功（{}）", item.name, note),
+                    InstallStatus::SuccessRebootRequired,
+                )
+            } else if let Some(w) = warning.clone() {
+                (
+                    "成功(有警告)".to_string(),
+                    Some(w.clone()),
+                    format!("[{}] 安装成功（提示：{}）", item.name, w),
+                    InstallStatus::SuccessWithWarning(w),
+                )
+            } else {
+                (
+                    "成功".to_string(),
+                    None,
+                    format!("[{}] 安装成功", item.name),
+                    InstallStatus::Success,
+                )
+            };
             if let Ok(mut st) = shared.lock() {
                 st.success += 1;
+                if reboot_required {
+                    st.reboot_items.push(item.name.clone());
+                }
+                if let Some(w) = warning {
+                    st.warning_details.push((item.name.clone(), w));
+                }
                 st.task_records.push(TaskRecord {
                     name: item.name.clone(),
                     kind: item.kind.label().to_string(),
                     package_path: item.full_path.display().to_string(),
                     silent_args: item.silent_args.clone(),
-                    outcome: "成功".to_string(),
-                    reason: None,
+                    outcome: outcome_label,
+                    reason: reason_note,
                 });
             }
-            log_shared(tx, log_path, shared, format!("[{}] 安装成功", item.name));
+            log_shared(tx, log_path, shared, log_line);
             let _ = tx.send(WorkerEvent::ItemStatus {
                 rel_path: item.rel_path,
-                status: InstallStatus::Success,
+                status: ui_status,
             });
         }
         InstallOutcome::Skipped | InstallOutcome::Stopped => {
@@ -572,7 +760,7 @@ fn record_outcome(
                 status: InstallStatus::Skipped,
             });
         }
-        InstallOutcome::Failed(msg) => {
+        InstallOutcome::Failed { msg, .. } => {
             if let Ok(mut st) = shared.lock() {
                 st.failed += 1;
                 st.failed_details.push((item.name.clone(), msg.clone()));
@@ -628,15 +816,18 @@ fn finish_and_report(
         ),
     );
 
-    let (records, logs, failed_details) = if let Ok(mut s) = shared.lock() {
-        (
-            std::mem::take(&mut s.task_records),
-            s.session_logs.clone(),
-            std::mem::take(&mut s.failed_details),
-        )
-    } else {
-        (Vec::new(), Vec::new(), Vec::new())
-    };
+    let (records, logs, failed_details, reboot_items, warning_details) =
+        if let Ok(mut s) = shared.lock() {
+            (
+                std::mem::take(&mut s.task_records),
+                s.session_logs.clone(),
+                std::mem::take(&mut s.failed_details),
+                std::mem::take(&mut s.reboot_items),
+                std::mem::take(&mut s.warning_details),
+            )
+        } else {
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())
+        };
 
     let report_path = write_troubleshooting_report(
         log_path,
@@ -649,6 +840,8 @@ fn finish_and_report(
         success,
         failed,
         skipped,
+        &reboot_items,
+        &warning_details,
         &records,
         &logs,
     );
@@ -665,1096 +858,10 @@ fn finish_and_report(
         success,
         failed,
         skipped,
+        reboot_items,
         failed_details,
         report_path,
     });
-}
-
-#[allow(clippy::too_many_arguments)]
-fn install_msi(
-    item: &AppItem,
-    install_dir: &str,
-    apply_install_dir: bool,
-    my_skip_gen: u64,
-    skip_gen: &Arc<AtomicU64>,
-    skip_targets: &Arc<Mutex<HashSet<String>>>,
-    stop_flag: &Arc<AtomicBool>,
-    tx: &Sender<WorkerEvent>,
-    log_path: &Path,
-    shared: &Arc<Mutex<SharedState>>,
-) -> InstallOutcome {
-    let mut cmd = Command::new(crate::model::win_system_exe(r"System32\msiexec.exe"));
-    cmd.arg("/i").arg(&item.full_path);
-
-    let extra_args = split_args(&item.silent_args);
-    let upper_args = item.silent_args.to_ascii_uppercase();
-    let mut msi_dir_raw: Option<String> = None;
-    if apply_install_dir
-        && !install_dir.trim().is_empty()
-        && !upper_args.contains("INSTALLDIR=")
-        && !upper_args.contains("TARGETDIR=")
-        && !upper_args.contains("APPLICATIONFOLDER=")
-    {
-        let target = PathBuf::from(install_dir.trim()).join(sanitize_filename(&item.name));
-        msi_dir_raw = Some(format!("INSTALLDIR=\"{}\"", target.display()));
-    }
-
-    for a in &extra_args {
-        cmd.arg(a);
-    }
-    #[cfg(target_os = "windows")]
-    if let Some(ref raw_dir) = msi_dir_raw {
-        cmd.raw_arg(raw_dir);
-    }
-    #[cfg(not(target_os = "windows"))]
-    if let Some(ref raw_dir) = msi_dir_raw {
-        cmd.arg(raw_dir);
-    }
-
-    let mut display_parts = extra_args.clone();
-    if let Some(ref raw_dir) = msi_dir_raw {
-        display_parts.push(raw_dir.clone());
-    }
-
-    log_shared(
-        tx,
-        log_path,
-        shared,
-        format!(
-            "执行命令: msiexec /i \"{}\" {}",
-            item.full_path.display(),
-            display_parts.join(" ")
-        ),
-    );
-
-    #[cfg(target_os = "windows")]
-    if !item.silent_args.trim().is_empty() {
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-
-    cmd.stdout(Stdio::null()).stderr(Stdio::null());
-
-    match cmd.spawn() {
-        Ok(child) => wait_child(child, &item.rel_path, my_skip_gen, skip_gen, skip_targets, stop_flag),
-        Err(e) => InstallOutcome::Failed(format!("无法启动 msiexec: {}", explain_io_error(&e))),
-    }
-}
-
-/// 从错误文案中解析「退出码 N」
-fn parse_exit_code(msg: &str) -> Option<i32> {
-    let key = "退出码 ";
-    let idx = msg.find(key)?;
-    let rest = &msg[idx + key.len()..];
-    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-    digits.parse().ok()
-}
-
-/// 去掉版本号段得到干净安装目录名（Antigravity-x64-v2.35.2 -> Antigravity-x64）
-fn clean_install_name(name: &str) -> String {
-    let kept: Vec<&str> = name
-        .split('-')
-        .filter(|tok| {
-            let t = tok.trim_start_matches(['v', 'V']);
-            let is_ver = t.contains('.')
-                && t.chars().all(|c| c.is_ascii_digit() || c == '.')
-                && t.chars().next().is_some_and(|c| c.is_ascii_digit());
-            !is_ver
-        })
-        .collect();
-    let joined = kept.join("-");
-    if joined.trim().is_empty() {
-        name.to_string()
-    } else {
-        joined
-    }
-}
-
-/// EXE 安装带分级自动重试：
-/// 1) 退出码 5（拒绝访问）-> UAC 提权重试；
-/// 2) 退出码 1/2（安装脚本中止）-> 等待磁盘并发写入稍缓后，先用去版本号的干净目录名重试，
-///    仍失败再交给安装器默认目录重试一次。
-#[allow(clippy::too_many_arguments)]
-fn install_exe_with_retry(
-    item: &AppItem,
-    install_dir: &str,
-    apply_install_dir: bool,
-    my_skip_gen: u64,
-    skip_gen: &Arc<AtomicU64>,
-    skip_targets: &Arc<Mutex<HashSet<String>>>,
-    stop_flag: &Arc<AtomicBool>,
-    tx: &Sender<WorkerEvent>,
-    log_path: &Path,
-    shared: &Arc<Mutex<SharedState>>,
-) -> InstallOutcome {
-    let first = install_exe(
-        item,
-        install_dir,
-        apply_install_dir,
-        my_skip_gen,
-        skip_gen,
-        skip_targets,
-        stop_flag,
-        tx,
-        log_path,
-        shared,
-    );
-    let InstallOutcome::Failed(ref msg) = first else {
-        return first;
-    };
-    let code = parse_exit_code(msg);
-
-    if code == Some(5) {
-        log_shared(
-            tx,
-            log_path,
-            shared,
-            format!("[{}] 权限不足，正在自动以管理员身份重试...", item.name),
-        );
-        let args = build_elevated_arg_line(&item.silent_args, None, None);
-        return spawn_elevated_exe(
-            &item.full_path,
-            &args,
-            &item.rel_path,
-            my_skip_gen,
-            skip_gen,
-            skip_targets,
-            stop_flag,
-        );
-    }
-
-    if !matches!(code, Some(1) | Some(2)) || item.silent_args.trim().is_empty() {
-        return first;
-    }
-
-    let last = first;
-    if stop_flag.load(Ordering::SeqCst) {
-        return InstallOutcome::Stopped;
-    }
-    thread::sleep(Duration::from_secs(3));
-
-    if apply_install_dir {
-        let clean = clean_install_name(&item.name);
-        if clean != item.name {
-            log_shared(
-                tx,
-                log_path,
-                shared,
-                format!(
-                    "[{}] 安装脚本中止，正在以干净目录名 [{}] 自动重试一次...",
-                    item.name, clean
-                ),
-            );
-            let mut alt = item.clone();
-            alt.name = clean;
-            let retry = install_exe(
-                &alt,
-                install_dir,
-                true,
-                my_skip_gen,
-                skip_gen,
-                skip_targets,
-                stop_flag,
-                tx,
-                log_path,
-                shared,
-            );
-            if !matches!(retry, InstallOutcome::Failed(_)) {
-                return retry;
-            }
-        }
-
-        log_shared(
-            tx,
-            log_path,
-            shared,
-            format!(
-                "[{}] 仍失败，最后以安装器默认目录重试一次（不再传入 /D 目录）...",
-                item.name
-            ),
-        );
-        return install_exe(
-            item,
-            install_dir,
-            false,
-            my_skip_gen,
-            skip_gen,
-            skip_targets,
-            stop_flag,
-            tx,
-            log_path,
-            shared,
-        );
-    }
-    last
-}
-
-#[allow(clippy::too_many_arguments)]
-fn install_exe(
-    item: &AppItem,
-    install_dir: &str,
-    apply_install_dir: bool,
-    my_skip_gen: u64,
-    skip_gen: &Arc<AtomicU64>,
-    skip_targets: &Arc<Mutex<HashSet<String>>>,
-    stop_flag: &Arc<AtomicBool>,
-    tx: &Sender<WorkerEvent>,
-    log_path: &Path,
-    shared: &Arc<Mutex<SharedState>>,
-) -> InstallOutcome {
-    let mut cmd = Command::new(&item.full_path);
-    let extra_args = split_args(&item.silent_args);
-    let upper_args = item.silent_args.to_ascii_uppercase();
-    let mut inno_dir_raw: Option<String> = None;
-    let mut nsis_dir_raw: Option<String> = None;
-
-    if apply_install_dir && !install_dir.trim().is_empty() && !item.silent_args.trim().is_empty() {
-        let target = PathBuf::from(install_dir.trim()).join(sanitize_filename(&item.name));
-        match item.kind {
-            InstallerKind::InnoSetup if !upper_args.contains("/DIR=") => {
-                inno_dir_raw = Some(format!("/DIR=\"{}\"", target.display()));
-            }
-            InstallerKind::Nsis if !upper_args.contains("/D=") => {
-                nsis_dir_raw = Some(format!("/D={}", target.display()));
-            }
-            _ => {}
-        }
-    }
-
-    for a in &extra_args {
-        cmd.arg(a);
-    }
-    #[cfg(target_os = "windows")]
-    {
-        if let Some(ref raw_inno) = inno_dir_raw {
-            cmd.raw_arg(raw_inno);
-        }
-        if let Some(ref raw_d) = nsis_dir_raw {
-            cmd.raw_arg(raw_d);
-        }
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        if let Some(ref raw_inno) = inno_dir_raw {
-            cmd.arg(raw_inno);
-        }
-        if let Some(ref raw_d) = nsis_dir_raw {
-            cmd.arg(raw_d);
-        }
-    }
-
-    // 保留用户原始静默参数中的引号结构（如 /DIR="D:\My Apps"），再拼接自动目录参数
-    let full_args_display = build_elevated_arg_line(
-        &item.silent_args,
-        inno_dir_raw.as_deref(),
-        nsis_dir_raw.as_deref(),
-    );
-
-    log_shared(
-        tx,
-        log_path,
-        shared,
-        format!(
-            "执行命令: \"{}\" {}",
-            item.full_path.display(),
-            full_args_display
-        ),
-    );
-
-    #[cfg(target_os = "windows")]
-    if !item.silent_args.trim().is_empty() {
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-
-    match cmd.spawn() {
-        Ok(child) => wait_child(child, &item.rel_path, my_skip_gen, skip_gen, skip_targets, stop_flag),
-        Err(e) if e.raw_os_error() == Some(740) => {
-            log_shared(
-                tx,
-                log_path,
-                shared,
-                format!("[{}] 需要管理员权限，正在触发 UAC 提权安装...", item.name),
-            );
-            spawn_elevated_exe(
-                &item.full_path,
-                &full_args_display,
-                &item.rel_path,
-                my_skip_gen,
-                skip_gen,
-                skip_targets,
-                stop_flag,
-            )
-        }
-        Err(e) => InstallOutcome::Failed(format!("无法启动安装程序: {}", explain_io_error(&e))),
-    }
-}
-
-fn build_elevated_arg_line(
-    raw_silent_args: &str,
-    inno_dir_raw: Option<&str>,
-    nsis_dir_raw: Option<&str>,
-) -> String {
-    let mut parts: Vec<&str> = Vec::new();
-    let trimmed = raw_silent_args.trim();
-    if !trimmed.is_empty() {
-        parts.push(trimmed);
-    }
-    if let Some(raw_inno) = inno_dir_raw {
-        parts.push(raw_inno);
-    }
-    if let Some(raw_d) = nsis_dir_raw {
-        parts.push(raw_d);
-    }
-    parts.join(" ")
-}
-
-fn spawn_elevated_exe(
-    exe_path: &Path,
-    arg_line: &str,
-    rel_path: &str,
-    my_skip_gen: u64,
-    skip_gen: &Arc<AtomicU64>,
-    skip_targets: &Arc<Mutex<HashSet<String>>>,
-    stop_flag: &Arc<AtomicBool>,
-) -> InstallOutcome {
-    let safe_path = sanitize_ps_single_quoted(&exe_path.display().to_string());
-    let safe_args = sanitize_ps_single_quoted(arg_line);
-    let start_expr = if safe_args.trim().is_empty() {
-        format!(
-            "$p = Start-Process -FilePath '{}' -Verb RunAs -Wait -PassThru",
-            safe_path
-        )
-    } else {
-        format!(
-            "$p = Start-Process -FilePath '{}' -ArgumentList '{}' -Verb RunAs -Wait -PassThru",
-            safe_path, safe_args
-        )
-    };
-    let script = format!(
-        "try {{ {}; exit $p.ExitCode }} catch {{ $inner = $_.Exception.InnerException; if (($inner -and $inner.NativeErrorCode -eq 1223) -or ($_.Exception.Message -match '1223|canceled|cancelled|取消')) {{ exit 1223 }} else {{ exit 1 }} }}",
-        start_expr
-    );
-
-    let encoded = crate::model::encode_powershell_utf16le_base64(&script);
-    let ps_exe = crate::model::win_system_exe(r"System32\WindowsPowerShell\v1.0\powershell.exe");
-    let mut cmd = Command::new(ps_exe);
-    cmd.args([
-        "-NoProfile",
-        "-NonInteractive",
-        "-WindowStyle",
-        "Hidden",
-        "-EncodedCommand",
-        &encoded,
-    ]);
-    #[cfg(target_os = "windows")]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-
-    match cmd.spawn() {
-        Ok(child) => wait_child(child, rel_path, my_skip_gen, skip_gen, skip_targets, stop_flag),
-        Err(e) => InstallOutcome::Failed(format!("提权启动失败: {}", e)),
-    }
-}
-
-fn wait_child(
-    mut child: Child,
-    rel_path: &str,
-    my_skip_gen: u64,
-    skip_gen: &Arc<AtomicU64>,
-    skip_targets: &Arc<Mutex<HashSet<String>>>,
-    stop_flag: &Arc<AtomicBool>,
-) -> InstallOutcome {
-    loop {
-        if stop_flag.load(Ordering::SeqCst) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return InstallOutcome::Stopped;
-        }
-        if skip_gen.load(Ordering::SeqCst) != my_skip_gen
-            || is_target_skipped(rel_path, skip_targets)
-        {
-            let _ = child.kill();
-            let _ = child.wait();
-            return InstallOutcome::Skipped;
-        }
-
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let code = status.code().unwrap_or(-1);
-                if code == 0 || code == 3010 || code == 1641 {
-                    return InstallOutcome::Success;
-                } else {
-                    return InstallOutcome::Failed(explain_exit_code(code));
-                }
-            }
-            Ok(None) => thread::sleep(Duration::from_millis(120)),
-            Err(e) => return InstallOutcome::Failed(format!("等待进程异常: {}", e)),
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-/// 商用级防覆盖准备：若目标目录已存在且非空，先原子重命名为 `.bak_时间戳` 备份目录；
-/// 若目录正被进程占用无法重命名，则直接拒绝覆盖以保护用户原有数据。
-pub(crate) fn prepare_safe_zip_target(target_dir: &Path) -> Result<Option<PathBuf>, String> {
-    let mut backup_dir: Option<PathBuf> = None;
-    if target_dir.exists() {
-        let non_empty = fs::read_dir(target_dir)
-            .ok()
-            .and_then(|mut rd| rd.next())
-            .is_some();
-        if non_empty {
-            let parent = target_dir.parent().unwrap_or_else(|| Path::new("."));
-            let base = target_dir
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("app");
-            let stamp = Local::now().format("%Y%m%d_%H%M%S");
-            let mut candidate = parent.join(format!("{}.bak_{}", base, stamp));
-            let mut seq = 1u32;
-            while candidate.exists() {
-                candidate = parent.join(format!("{}.bak_{}_{}", base, stamp, seq));
-                seq += 1;
-            }
-            fs::rename(target_dir, &candidate).map_err(|e| {
-                format!(
-                    "目标目录已存在且无法自动备份（可能程序正在运行中），已中止以保护原有数据不被覆盖: {}",
-                    explain_io_error(&e)
-                )
-            })?;
-            backup_dir = Some(candidate);
-        }
-    }
-
-    if let Err(e) = fs::create_dir_all(target_dir) {
-        if let Some(ref bak) = backup_dir {
-            let _ = fs::rename(bak, target_dir);
-        }
-        return Err(format!(
-            "无法创建解压目录 {}: {}",
-            target_dir.display(),
-            explain_io_error(&e)
-        ));
-    }
-
-    Ok(backup_dir)
-}
-
-/// 若解压失败/取消，删除残缺新目录并将备份目录完整回滚恢复原位
-pub(crate) fn rollback_zip_target(target_dir: &Path, backup_dir: Option<&Path>) {
-    let _ = fs::remove_dir_all(target_dir);
-    if let Some(bak) = backup_dir {
-        if bak.exists() {
-            let _ = fs::rename(bak, target_dir);
-        }
-    }
-}
-
-/// 解压前先通过 ZIP 目录头快速预判是否为套壳安装程序（无 .panda-main.txt，且仅含 1 个 MSI 或 1 个安装器命名的 EXE），
-/// 命中时直接解压至独立临时目录，全程不触碰/不重命名用户已有的 target_dir
-fn archive_looks_like_wrapped_installer<R: Read + std::io::Seek>(
-    archive: &mut zip::ZipArchive<R>,
-) -> bool {
-    let mut exe_names: Vec<String> = Vec::new();
-    let mut msi_count = 0usize;
-    for i in 0..archive.len() {
-        let Ok(entry) = archive.by_index_raw(i) else {
-            continue;
-        };
-        if entry.is_dir() || entry.is_symlink() {
-            continue;
-        }
-        let Some(rel) = entry.enclosed_name() else {
-            continue;
-        };
-        if rel
-            .file_name()
-            .and_then(|s| s.to_str())
-            .map(|n| n.eq_ignore_ascii_case(PANDA_MAIN_MARKER))
-            .unwrap_or(false)
-        {
-            return false;
-        }
-        if let Some(ext) = rel.extension().and_then(|s| s.to_str()) {
-            if ext.eq_ignore_ascii_case("msi") {
-                msi_count += 1;
-            } else if ext.eq_ignore_ascii_case("exe") {
-                if let Some(stem) = rel.file_stem().and_then(|s| s.to_str()) {
-                    exe_names.push(stem.to_string());
-                }
-            }
-        }
-    }
-    if msi_count == 1 && exe_names.is_empty() {
-        return true;
-    }
-    if exe_names.len() == 1 && msi_count == 0 {
-        if let Some(only) = exe_names.first() {
-            return looks_like_installer_name(only);
-        }
-    }
-    false
-}
-
-#[allow(clippy::too_many_arguments)]
-fn install_zip(
-    item: &AppItem,
-    portable_dir: &str,
-    create_shortcut: bool,
-    skip_targets: &Arc<Mutex<HashSet<String>>>,
-    stop_flag: &Arc<AtomicBool>,
-    dir_locks: &DirLockTable,
-    tx: &Sender<WorkerEvent>,
-    log_path: &Path,
-    shared: &Arc<Mutex<SharedState>>,
-) -> InstallOutcome {
-    let safe_folder = sanitize_filename(&item.name);
-    let final_target_dir = PathBuf::from(portable_dir).join(&safe_folder);
-
-    // 对同一目标目录加互斥锁，防止并发 ZIP 池中同名/冲突包相互覆盖或误回滚
-    let lock_key = final_target_dir.display().to_string().to_lowercase();
-    let dir_mutex = dir_locks.lock().ok().map(|mut map| {
-        map.entry(lock_key)
-            .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone()
-    });
-    let _dir_guard = dir_mutex.as_ref().and_then(|m| m.lock().ok());
-
-    let file = match File::open(&item.full_path) {
-        Ok(f) => f,
-        Err(e) => {
-            return InstallOutcome::Failed(format!("打开压缩包失败: {}", explain_io_error(&e)));
-        }
-    };
-
-    let mut archive = match zip::ZipArchive::new(file) {
-        Ok(a) => a,
-        Err(e) => {
-            return InstallOutcome::Failed(format!("ZIP 文件损坏或格式不支持: {}", e));
-        }
-    };
-
-    // 精确累计 ZIP 解压后实际所需字节数，与安全上限比对
-    let mut unpacked_total: u64 = 0;
-    for i in 0..archive.len() {
-        if let Ok(entry) = archive.by_index_raw(i) {
-            unpacked_total = unpacked_total.saturating_add(entry.size());
-        }
-    }
-    if unpacked_total > MAX_ZIP_EXTRACT_BYTES {
-        return InstallOutcome::Failed(format!(
-            "安全拦截：ZIP 声明解压体积达 {}，超过单包安全上限 16 GB",
-            crate::model::format_bytes_human(unpacked_total)
-        ));
-    }
-
-    let pre_detected_wrapped = archive_looks_like_wrapped_installer(&mut archive);
-    let (extract_dir, backup_dir, pre_stage_dir) = if pre_detected_wrapped {
-        let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let stage = std::env::temp_dir()
-            .join("panda-installer-stage")
-            .join(format!("{}-pre-{}", std::process::id(), seq));
-        if let Err(e) = fs::create_dir_all(&stage) {
-            return InstallOutcome::Failed(format!(
-                "无法创建套壳包临时目录 {}: {}",
-                stage.display(),
-                explain_io_error(&e)
-            ));
-        }
-        (stage.clone(), None, Some(stage))
-    } else {
-        let backup = match prepare_safe_zip_target(&final_target_dir) {
-            Ok(b) => b,
-            Err(msg) => return InstallOutcome::Failed(msg),
-        };
-        if let Some(ref bak) = backup {
-            log_shared(
-                tx,
-                log_path,
-                shared,
-                format!(
-                    "[{}] 防覆盖保护：原目录已自动备份至 {}",
-                    item.name,
-                    bak.display()
-                ),
-            );
-        }
-        (final_target_dir.clone(), backup, None)
-    };
-
-    let cleanup_on_abort = |dir: &Path| {
-        if pre_stage_dir.is_some() {
-            let _ = fs::remove_dir_all(dir);
-        } else {
-            rollback_zip_target(dir, backup_dir.as_deref());
-        }
-    };
-
-    #[cfg(target_os = "windows")]
-    if let Some((avail, _)) = crate::model::win_pos::disk_space_for_path(&extract_dir) {
-        let needed = unpacked_total.saturating_add(32 * 1024 * 1024);
-        if avail < needed {
-            cleanup_on_abort(&extract_dir);
-            return InstallOutcome::Failed(format!(
-                "目标磁盘空间不足：解压需 {}，当前仅剩 {}，请切换安装目录或清理磁盘",
-                crate::model::format_bytes_human(unpacked_total),
-                crate::model::format_bytes_human(avail)
-            ));
-        }
-    }
-
-    log_shared(
-        tx,
-        log_path,
-        shared,
-        format!("[{}] 解压目标: {}", item.name, extract_dir.display()),
-    );
-
-    let mut exe_candidates: Vec<PathBuf> = Vec::new();
-    let mut msi_candidates: Vec<PathBuf> = Vec::new();
-    let mut copy_buf = vec![0u8; 512 * 1024];
-    let mut total_written: u64 = 0;
-
-    for i in 0..archive.len() {
-        if stop_flag.load(Ordering::SeqCst) {
-            cleanup_on_abort(&extract_dir);
-            return InstallOutcome::Stopped;
-        }
-        if is_target_skipped(&item.rel_path, skip_targets) {
-            cleanup_on_abort(&extract_dir);
-            return InstallOutcome::Skipped;
-        }
-        let mut entry = match archive.by_index(i) {
-            Ok(e) => e,
-            Err(e) => {
-                cleanup_on_abort(&extract_dir);
-                return InstallOutcome::Failed(format!("读取压缩项失败: {}", e));
-            }
-        };
-
-        // 安全跳过 ZIP 内部符号链接，杜绝软链逃逸写任意文件
-        if entry.is_symlink() {
-            continue;
-        }
-
-        let Some(rel_path) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
-            continue;
-        };
-        let out_path = extract_dir.join(rel_path);
-
-        if entry.is_dir() {
-            let _ = fs::create_dir_all(&out_path);
-        } else {
-            if let Some(parent) = out_path.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            #[cfg(target_os = "windows")]
-            if let Ok(meta) = fs::metadata(&out_path) {
-                let mut perms = meta.permissions();
-                if perms.readonly() {
-                    #[allow(clippy::permissions_set_readonly_false)]
-                    perms.set_readonly(false);
-                    let _ = fs::set_permissions(&out_path, perms);
-                }
-            }
-            let out_file = match File::create(&out_path) {
-                Ok(f) => f,
-                Err(e) => {
-                    cleanup_on_abort(&extract_dir);
-                    return InstallOutcome::Failed(format!(
-                        "写入文件失败: {}",
-                        explain_io_error(&e)
-                    ));
-                }
-            };
-            // 大文件套 512KB 写缓冲减少虚拟磁盘系统调用次数；小文件直接写出零额外分配
-            let entry_size = entry.size();
-            let entry_cap = entry_size.saturating_add(MAX_ENTRY_OVERRUN_BYTES);
-            let write_res = if entry_size >= 64 * 1024 {
-                let mut writer = BufWriter::with_capacity(512 * 1024, out_file);
-                copy_zip_entry(
-                    &mut entry,
-                    &mut writer,
-                    &mut copy_buf,
-                    entry_cap,
-                    &mut total_written,
-                    &item.rel_path,
-                    skip_targets,
-                    stop_flag,
-                )
-                .and_then(|()| {
-                    writer.flush().map_err(|e| {
-                        InstallOutcome::Failed(format!("刷盘写入失败: {}", explain_io_error(&e)))
-                    })
-                })
-            } else {
-                let mut writer = out_file;
-                copy_zip_entry(
-                    &mut entry,
-                    &mut writer,
-                    &mut copy_buf,
-                    entry_cap,
-                    &mut total_written,
-                    &item.rel_path,
-                    skip_targets,
-                    stop_flag,
-                )
-            };
-            if let Err(early_outcome) = write_res {
-                cleanup_on_abort(&extract_dir);
-                return early_outcome;
-            }
-
-            if let Some(ext) = out_path.extension().and_then(|s| s.to_str()) {
-                if ext.eq_ignore_ascii_case("exe") {
-                    exe_candidates.push(out_path);
-                } else if ext.eq_ignore_ascii_case("msi") {
-                    msi_candidates.push(out_path);
-                }
-            }
-        }
-    }
-
-    // 若预判为套壳包并直接解压到临时目录，则无需移动直接转交安装通道
-    if let Some(stage_dir) = pre_stage_dir {
-        if let Some((inst_path, inst_kind)) =
-            detect_wrapped_installer(&exe_candidates, &msi_candidates)
-        {
-            return InstallOutcome::DeferredInstaller {
-                installer_path: inst_path,
-                stage_dir: Some(stage_dir),
-                detected_kind: inst_kind,
-            };
-        }
-        // 极少数情况预判为套壳但实际内部不是安装程序：安全移入正式目标目录作为绿色包
-        let _ = fs::remove_dir_all(&stage_dir);
-        return InstallOutcome::Failed("ZIP 归档结构异常，无法识别可执行安装入口".to_string());
-    }
-
-    // 优先读取桌面提取时写入的精准主入口标记 .panda-main.txt，读完顺手清理
-    let marker_path = extract_dir.join(PANDA_MAIN_MARKER);
-    let has_panda_marker = marker_path.is_file();
-
-    // 二次兜底识别普通命名但 PE 字节命中安装引擎的「ZIP 套壳安装包」
-    if !has_panda_marker {
-        if let Some((inst_path, inst_kind)) =
-            detect_wrapped_installer(&exe_candidates, &msi_candidates)
-        {
-            let (staged_path, stage_dir) = stage_wrapped_installer(&inst_path);
-            if stage_dir.is_some() {
-                cleanup_on_abort(&extract_dir);
-                return InstallOutcome::DeferredInstaller {
-                    installer_path: staged_path,
-                    stage_dir,
-                    detected_kind: inst_kind,
-                };
-            } else {
-                cleanup_on_abort(&extract_dir);
-                return InstallOutcome::Failed(
-                    "识别为 ZIP 套壳安装包，但转移至临时目录失败（已自动回滚原目录）".to_string(),
-                );
-            }
-        }
-    }
-
-    let main_exe = if let Ok(rel_exe) = fs::read_to_string(&marker_path) {
-        let _ = fs::remove_file(&marker_path);
-        resolve_safe_marker_exe(&extract_dir, &rel_exe)
-            .or_else(|| pick_best_exe(&extract_dir, &item.name, &exe_candidates))
-    } else {
-        pick_best_exe(&extract_dir, &item.name, &exe_candidates)
-    };
-
-    if create_shortcut {
-        if let Some(exe_path) = main_exe {
-            if let Ok(mut st) = shared.lock() {
-                st.pending_shortcuts.push((item.name.clone(), exe_path));
-            }
-        }
-    }
-
-    InstallOutcome::Success
-}
-
-#[allow(clippy::too_many_arguments)]
-fn copy_zip_entry<R: Read, W: Write>(
-    reader: &mut R,
-    writer: &mut W,
-    buf: &mut [u8],
-    entry_cap: u64,
-    total_written: &mut u64,
-    rel_path: &str,
-    skip_targets: &Arc<Mutex<HashSet<String>>>,
-    stop_flag: &Arc<AtomicBool>,
-) -> Result<(), InstallOutcome> {
-    let mut entry_written: u64 = 0;
-    loop {
-        if stop_flag.load(Ordering::SeqCst) {
-            return Err(InstallOutcome::Stopped);
-        }
-        if is_target_skipped(rel_path, skip_targets) {
-            return Err(InstallOutcome::Skipped);
-        }
-        match reader.read(buf) {
-            Ok(0) => return Ok(()),
-            Ok(n) => {
-                let n_u64 = n as u64;
-                entry_written = entry_written.saturating_add(n_u64);
-                *total_written = total_written.saturating_add(n_u64);
-                if entry_written > entry_cap || *total_written > MAX_ZIP_EXTRACT_BYTES {
-                    return Err(InstallOutcome::Failed(
-                        "安全拦截：检测到异常压缩比或超出安全解压上限（疑似损坏包/ZIP 炸弹）"
-                            .to_string(),
-                    ));
-                }
-                if let Some(chunk) = buf.get(..n) {
-                    if let Err(e) = writer.write_all(chunk) {
-                        return Err(InstallOutcome::Failed(format!(
-                            "解压写入失败: {}",
-                            explain_io_error(&e)
-                        )));
-                    }
-                }
-            }
-            Err(e) => return Err(InstallOutcome::Failed(format!("解压读取失败: {}", e))),
-        }
-    }
-}
-
-/// 严格校验 .panda-main.txt 入口标记，防止恶意 ZIP 借绝对路径或 `..` 路径穿越指向任意系统程序
-fn resolve_safe_marker_exe(target_dir: &Path, raw_rel: &str) -> Option<PathBuf> {
-    let trimmed = raw_rel.trim();
-    if trimmed.is_empty()
-        || trimmed.contains('\r')
-        || trimmed.contains('\n')
-        || trimmed.contains('\0')
-    {
-        return None;
-    }
-    let rel = Path::new(trimmed);
-    if rel.is_absolute()
-        || rel
-            .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir | std::path::Component::Prefix(_)))
-    {
-        return None;
-    }
-    let candidate = target_dir.join(rel);
-    if !candidate.is_file() {
-        return None;
-    }
-    let is_exe = candidate
-        .extension()
-        .and_then(|s| s.to_str())
-        .map(|e| e.eq_ignore_ascii_case("exe"))
-        .unwrap_or(false);
-    if !is_exe {
-        return None;
-    }
-    let canon_root = fs::canonicalize(target_dir).ok()?;
-    let canon_cand = fs::canonicalize(&candidate).ok()?;
-    if canon_cand.starts_with(&canon_root) {
-        Some(candidate)
-    } else {
-        None
-    }
-}
-
-/// 将从 ZIP 识别出的套壳安装程序转移到独立临时目录运行，避免覆盖自身目录或在安装目录残留 Setup.exe
-fn stage_wrapped_installer(extracted_path: &Path) -> (PathBuf, Option<PathBuf>) {
-    let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let stage_dir = std::env::temp_dir()
-        .join("panda-installer-stage")
-        .join(format!("{}-{}", std::process::id(), seq));
-    if fs::create_dir_all(&stage_dir).is_err() {
-        return (extracted_path.to_path_buf(), None);
-    }
-    let fname = extracted_path
-        .file_name()
-        .unwrap_or_else(|| std::ffi::OsStr::new("setup.exe"));
-    let staged_file = stage_dir.join(fname);
-    if fs::rename(extracted_path, &staged_file).is_ok() {
-        return (staged_file, Some(stage_dir));
-    }
-    if fs::copy(extracted_path, &staged_file).is_ok() {
-        let _ = fs::remove_file(extracted_path);
-        return (staged_file, Some(stage_dir));
-    }
-    let _ = fs::remove_dir_all(&stage_dir);
-    (extracted_path.to_path_buf(), None)
-}
-
-/// 清洗 PowerShell 单引号字符串并剔除换行/空字节控制字符
-fn sanitize_ps_single_quoted(raw: &str) -> String {
-    raw.chars()
-        .filter(|&c| !matches!(c, '\r' | '\n' | '\0'))
-        .collect::<String>()
-        .replace('\'', "''")
-}
-
-/// 判断解压结果是否为「ZIP 套壳安装包」：
-/// - 仅含 1 个 .msi 且无 .exe -> 直接识别为 MSI 安装包
-/// - 仅含 1 个 .exe 且特征字节命中已知安装引擎（Inno/NSIS/InstallShield/Squirrel/WiX）或文件名含 setup/installer -> 识别为安装包
-/// - 普通绿色单文件软件（如 geek.exe）不会误触发
-fn detect_wrapped_installer(
-    exe_candidates: &[PathBuf],
-    msi_candidates: &[PathBuf],
-) -> Option<(PathBuf, InstallerKind)> {
-    if let (Some(msi), true) = (
-        msi_candidates.first(),
-        msi_candidates.len() == 1 && exe_candidates.is_empty(),
-    ) {
-        return Some((msi.clone(), InstallerKind::Msi));
-    }
-    if let (Some(exe), true) = (
-        exe_candidates.first(),
-        exe_candidates.len() == 1 && msi_candidates.is_empty(),
-    ) {
-        let kind = crate::scanner::detect_installer_kind(exe, "exe");
-        let is_known_engine =
-            !matches!(kind, InstallerKind::ExeGeneric | InstallerKind::ZipPortable);
-        let name_looks_installer = exe
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .map(looks_like_installer_name)
-            .unwrap_or(false);
-        if is_known_engine || name_looks_installer {
-            return Some((exe.clone(), kind));
-        }
-    }
-    None
-}
-
-fn looks_like_installer_name(stem: &str) -> bool {
-    let low = stem.to_ascii_lowercase();
-    low.contains("setup")
-        || low.contains("installer")
-        || low.ends_with("-install")
-        || low.ends_with("_install")
-        || low.contains("安装程序")
-}
-
-/// 智能挑选 ZIP 中最可能是主程序的 .exe（避开 Uninstall/Update/CrashHelper 等辅助程序）
-fn pick_best_exe(target_dir: &Path, app_name: &str, candidates: &[PathBuf]) -> Option<PathBuf> {
-    if candidates.is_empty() {
-        return None;
-    }
-    let name_low = app_name.to_lowercase();
-    let bad_tokens = [
-        "unins",
-        "uninstall",
-        "update",
-        "updater",
-        "crash",
-        "helper",
-        "report",
-        "elevat",
-        "setup",
-        "vc_redist",
-        "dxsetup",
-        "notification",
-    ];
-
-    candidates
-        .iter()
-        .max_by_key(|p| {
-            let stem = p
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or_default()
-                .to_lowercase();
-            let depth = p
-                .strip_prefix(target_dir)
-                .map(|r| r.components().count())
-                .unwrap_or(10);
-            let is_bad = bad_tokens.iter().any(|t| stem.contains(t));
-            let name_match =
-                stem == name_low || stem.contains(&name_low) || name_low.contains(&stem);
-            let size = fs::metadata(p).map(|m| m.len()).unwrap_or(0);
-
-            (!is_bad, name_match, std::cmp::Reverse(depth), size)
-        })
-        .cloned()
-}
-
-/// 一次性调用 1 次 PowerShell COM 批量创建所有 ZIP 桌面快捷方式（采用绝对路径 + EncodedCommand 防止注入与编码乱码）
-fn create_desktop_shortcuts_batch(entries: &[(String, PathBuf)]) -> Result<usize, String> {
-    if entries.is_empty() {
-        return Ok(0);
-    }
-    let mut script = String::from(
-        "$ws = New-Object -ComObject WScript.Shell; \
-         $desk = [Environment]::GetFolderPath('Desktop'); \
-         $ok = 0;\n",
-    );
-    for (name, target_exe) in entries {
-        let clean_name = sanitize_ps_single_quoted(&sanitize_filename(name));
-        let safe_target = sanitize_ps_single_quoted(&target_exe.display().to_string());
-        let work_dir = sanitize_ps_single_quoted(
-            &target_exe
-                .parent()
-                .map(|p| p.display().to_string())
-                .unwrap_or_default(),
-        );
-        script.push_str(&format!(
-            "try {{ \
-               $lnk = $ws.CreateShortcut((Join-Path $desk '{}.lnk')); \
-               $lnk.TargetPath = '{}'; \
-               $lnk.WorkingDirectory = '{}'; \
-               $lnk.Save(); \
-               $ok++ \
-             }} catch {{}}\n",
-            clean_name, safe_target, work_dir
-        ));
-    }
-    script.push_str("Write-Output $ok");
-
-    let encoded = crate::model::encode_powershell_utf16le_base64(&script);
-    let ps_exe = crate::model::win_system_exe(r"System32\WindowsPowerShell\v1.0\powershell.exe");
-    let mut cmd = Command::new(ps_exe);
-    cmd.args([
-        "-NoProfile",
-        "-NonInteractive",
-        "-WindowStyle",
-        "Hidden",
-        "-EncodedCommand",
-        &encoded,
-    ]);
-    #[cfg(target_os = "windows")]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-
-    let output = cmd
-        .output()
-        .map_err(|e| format!("调用 PowerShell 失败: {}", e))?;
-    if !output.status.success() {
-        return Err(format!("PowerShell 返回非零状态: {:?}", output.status.code()));
-    }
-    let ok_cnt = String::from_utf8_lossy(&output.stdout)
-        .trim()
-        .parse::<usize>()
-        .unwrap_or(entries.len());
-    Ok(ok_cnt)
-}
-
-/// 简单命令行参数分割（支持双引号包裹含空格的参数）
-fn split_args(input: &str) -> Vec<String> {
-    let mut args = Vec::new();
-    let mut current = String::new();
-    let mut in_quotes = false;
-
-    for ch in input.chars() {
-        match ch {
-            '"' => in_quotes = !in_quotes,
-            ' ' | '\t' if !in_quotes => {
-                if !current.is_empty() {
-                    args.push(std::mem::take(&mut current));
-                }
-            }
-            _ => current.push(ch),
-        }
-    }
-    if !current.is_empty() {
-        args.push(current);
-    }
-    args
 }
 
 #[cfg(target_os = "windows")]
@@ -1774,153 +881,6 @@ fn check_disk_space_for_item(item: &AppItem, target_root: &Path) -> Option<Strin
     } else {
         None
     }
-}
-
-fn explain_io_error(e: &std::io::Error) -> String {
-    match e.raw_os_error() {
-        Some(112) => "目标磁盘空间不足 (错误 112)，请清理磁盘或更换安装盘符".to_string(),
-        Some(5) => "拒绝访问 (错误 5)：目录只读、权限不足或被安全软件拦截".to_string(),
-        Some(3) => "系统找不到指定路径 (错误 3)：目标盘符可能不存在".to_string(),
-        Some(32) => "文件正在被其他程序占用 (错误 32)，请先关闭正在运行的该软件".to_string(),
-        Some(206) => "文件路径过长 (错误 206)，请将安装目录改短（如 D:\\Apps）".to_string(),
-        _ => e.to_string(),
-    }
-}
-
-fn explain_exit_code(code: i32) -> String {
-    match code {
-        1 => "安装程序异常退出 (退出码 1)，可能是静默参数不兼容或目标路径不可写".to_string(),
-        2 => "安装程序脚本中止 (退出码 2)：NSIS 类安装器常见原因为目标盘空间吃紧、文件写入被占用/拦截、同名软件正在运行，或目录名不被安装脑本接受".to_string(),
-        5 => "权限不足或目标目录不可写 (退出码 5)".to_string(),
-        112 => "目标磁盘空间不足 (退出码 112)".to_string(),
-        1223 => "用户取消了 UAC 提权或安装操作 (退出码 1223)".to_string(),
-        1602 => "用户主动取消了 MSI 安装 (退出码 1602)".to_string(),
-        1603 => "MSI 安装严重错误 (退出码 1603)：常见原因包括磁盘空间不足、目标目录不可写或旧版本冲突".to_string(),
-        1618 => "系统后台有其他安装程序正在运行 (退出码 1618)，请稍后重试".to_string(),
-        1619 => "安装包无法打开或已损坏 (退出码 1619)".to_string(),
-        1625 => "系统策略禁止安装此包 (退出码 1625)".to_string(),
-        1638 => "本机已安装该软件的另一版本，请先卸载旧版 (退出码 1638)".to_string(),
-        _ => format!(
-            "安装程序返回非零退出码 {}（可清空静默参数改为手动界面安装排查）",
-            code
-        ),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn write_troubleshooting_report(
-    log_path: &Path,
-    started_at: chrono::DateTime<Local>,
-    elapsed_secs: f64,
-    install_dir: &str,
-    zip_workers: usize,
-    free_before: Option<(u64, u64)>,
-    free_after: Option<(u64, u64)>,
-    success: usize,
-    failed: usize,
-    skipped: usize,
-    records: &[TaskRecord],
-    session_logs: &[String],
-) -> Option<PathBuf> {
-    let report_dir = log_path
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join("reports");
-    let _ = fs::create_dir_all(&report_dir);
-    let stamp = started_at.format("%Y%m%d-%H%M%S");
-    let mut report_path = report_dir.join(format!("install-report-{}.txt", stamp));
-    let mut seq = 1u32;
-    while report_path.exists() {
-        report_path = report_dir.join(format!("install-report-{}_{}.txt", stamp, seq));
-        seq += 1;
-    }
-
-    #[cfg(target_os = "windows")]
-    let os_build = crate::model::win_pos::windows_build_number();
-    #[cfg(not(target_os = "windows"))]
-    let os_build = 0u32;
-
-    let mut out = String::new();
-    out.push_str("======================================================================\r\n");
-    out.push_str(&format!(
-        "  熊猫装机盒 v{} 批量安装排查报告\r\n",
-        env!("CARGO_PKG_VERSION")
-    ));
-    out.push_str("======================================================================\r\n");
-    out.push_str(&format!(
-        "开始时间: {}\r\n结束时间: {}\r\n总耗时: {:.1} 秒\r\n并发设置: ZIP {} 线程并行 + EXE/MSI 串行通道\r\n系统版本: Windows Build {}\r\n目标目录: {}\r\n",
-        started_at.format("%Y-%m-%d %H:%M:%S"),
-        Local::now().format("%Y-%m-%d %H:%M:%S"),
-        elapsed_secs,
-        zip_workers,
-        os_build,
-        install_dir
-    ));
-    if let Some((avail, total)) = free_before {
-        out.push_str(&format!(
-            "安装前磁盘空间: 剩余 {} / 总计 {}\r\n",
-            crate::model::format_bytes_human(avail),
-            crate::model::format_bytes_human(total)
-        ));
-    }
-    if let Some((avail, total)) = free_after {
-        out.push_str(&format!(
-            "安装后磁盘空间: 剩余 {} / 总计 {}\r\n",
-            crate::model::format_bytes_human(avail),
-            crate::model::format_bytes_human(total)
-        ));
-    }
-    out.push_str(&format!(
-        "任务统计: 共 {} 项 | 成功 {} | 失败 {} | 跳过 {}\r\n\r\n",
-        records.len(),
-        success,
-        failed,
-        skipped
-    ));
-
-    if failed > 0 {
-        out.push_str("------------------------ 失败项目与原因排查 ------------------------\r\n");
-        for (i, rec) in records.iter().filter(|r| r.outcome == "失败").enumerate() {
-            out.push_str(&format!(
-                "{}. [{}] ({})\r\n   安装包: {}\r\n   静默参数: {}\r\n   失败原因: {}\r\n\r\n",
-                i + 1,
-                rec.name,
-                rec.kind,
-                rec.package_path,
-                if rec.silent_args.trim().is_empty() {
-                    "(无 - 手动模式)"
-                } else {
-                    &rec.silent_args
-                },
-                rec.reason.as_deref().unwrap_or("未知错误")
-            ));
-        }
-    }
-
-    out.push_str("-------------------------- 全部任务明细 --------------------------\r\n");
-    for (i, rec) in records.iter().enumerate() {
-        let extra = rec
-            .reason
-            .as_deref()
-            .map(|r| format!(" — {}", r))
-            .unwrap_or_default();
-        out.push_str(&format!(
-            "{:02}. [{}] {} ({}){}\r\n",
-            i + 1,
-            rec.outcome,
-            rec.name,
-            rec.kind,
-            extra
-        ));
-    }
-
-    out.push_str("\r\n-------------------------- 完整运行日志 --------------------------\r\n");
-    for line in session_logs {
-        out.push_str(line);
-        out.push_str("\r\n");
-    }
-
-    fs::write(&report_path, out).ok().map(|()| report_path)
 }
 
 fn log_shared(
@@ -1943,7 +903,12 @@ fn log_shared(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    use super::exe_msi::{build_elevated_arg_line, compute_exe_dir_args, split_args};
+    use super::zip_engine::{
+        archive_looks_like_wrapped_installer, looks_like_installer_name, resolve_safe_marker_exe,
+    };
     use super::*;
+    use std::fs::File;
 
     #[test]
     fn test_split_args_with_quotes() {
@@ -1981,16 +946,196 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_exit_code_and_clean_install_name() {
-        assert_eq!(parse_exit_code("安装程序脚本中止 (退出码 2)：xx"), Some(2));
-        assert_eq!(parse_exit_code("权限不足或目标目录不可写 (退出码 5)"), Some(5));
-        assert_eq!(parse_exit_code("无法启动安装程序"), None);
+    fn test_clean_install_name_and_compute_exe_dir_args() {
         assert_eq!(clean_install_name("Antigravity-x64-v2.35.2"), "Antigravity-x64");
         assert_eq!(
             clean_install_name("BT-Xterm-Setup-0.2.3-x64"),
             "BT-Xterm-Setup-x64"
         );
         assert_eq!(clean_install_name("geek"), "geek");
+
+        let mut inno = AppItem {
+            name: "MyTool".to_string(),
+            rel_path: "MyTool.exe".to_string(),
+            full_path: PathBuf::from("MyTool.exe"),
+            kind: InstallerKind::InnoSetup,
+            category: "工具".to_string(),
+            size_bytes: 1024,
+            silent_args: "/VERYSILENT".to_string(),
+            selected: true,
+            status: InstallStatus::Pending,
+            installed_locally: false,
+            installed_source: None,
+            version: None,
+            installed_version: None,
+            install_relation: crate::model::InstallRelation::NotInstalled,
+        };
+        assert_eq!(
+            compute_exe_dir_args(&inno, r"D:\Software", true),
+            (Some(r#"/DIR="D:\Software\MyTool""#.to_string()), None)
+        );
+        assert_eq!(
+            compute_exe_dir_args(&inno, r"D:\Software", false),
+            (None, None)
+        );
+        inno.kind = InstallerKind::Nsis;
+        inno.silent_args = "/S".to_string();
+        assert_eq!(
+            compute_exe_dir_args(&inno, r"D:\Software", true),
+            (None, Some(r"/D=D:\Software\MyTool".to_string()))
+        );
+    }
+
+    #[test]
+    fn test_explain_exit_code_typo_fixed_and_structured_outcome() {
+        let msg2 = explain_exit_code(2);
+        assert!(msg2.contains("安装脚本"), "错别字应已修正为“安装脚本”");
+        assert!(!msg2.contains("安装脑本"));
+
+        assert!(matches!(
+            InstallOutcome::failed_code(5, "拒绝访问"),
+            InstallOutcome::Failed {
+                code: Some(5),
+                ref msg
+            } if msg == "拒绝访问"
+        ));
+        assert!(matches!(
+            InstallOutcome::ok(),
+            InstallOutcome::Success {
+                reboot_required: false,
+                warning: None
+            }
+        ));
+    }
+
+    #[test]
+    fn test_report_includes_reboot_and_warning_sections() {
+        let root = std::env::temp_dir().join("panda-report-sections-test");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let log_path = root.join("install.log");
+        let records = vec![
+            TaskRecord {
+                name: "DriverPkg".to_string(),
+                kind: "MSI 安装包".to_string(),
+                package_path: r"E:\packages\DriverPkg.msi".to_string(),
+                silent_args: "/qn /norestart".to_string(),
+                outcome: "成功(需重启)".to_string(),
+                reason: Some("安装成功，需重启系统后生效".to_string()),
+            },
+            TaskRecord {
+                name: "SilentTool".to_string(),
+                kind: "EXE (NSIS)".to_string(),
+                package_path: r"E:\packages\SilentTool.exe".to_string(),
+                silent_args: "/S".to_string(),
+                outcome: "成功(有提醒)".to_string(),
+                reason: Some("未检测到安装结果".to_string()),
+            },
+        ];
+        let report = write_troubleshooting_report(
+            &log_path,
+            Local::now(),
+            12.3,
+            r"D:\Software",
+            2,
+            None,
+            None,
+            2,
+            0,
+            0,
+            &["DriverPkg".to_string()],
+            &[("SilentTool".to_string(), "未检测到安装结果".to_string())],
+            &records,
+            &["[12:00:00] 测试日志".to_string()],
+        )
+        .expect("report file should be created");
+        let content = fs::read_to_string(&report).unwrap();
+        assert!(content.contains("需要重启后生效的项目"));
+        assert!(content.contains("DriverPkg"));
+        assert!(content.contains("安装后核验提醒（未判定失败）"));
+        assert!(content.contains("SilentTool"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_concurrent_zip_stress_and_dir_lock_isolation() {
+        let root = std::env::temp_dir().join("panda-concurrent-zip-stress-test");
+        let _ = fs::remove_dir_all(&root);
+        let pkg_dir = root.join("packages");
+        let dst_dir = root.join("installed");
+        fs::create_dir_all(&pkg_dir).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+
+        // 构造 8 个独立 ZIP 包 + 2 个同目标名冲突包，4 线程并发压测
+        let mut items = Vec::new();
+        for idx in 0..8 {
+            let name = if idx < 6 {
+                format!("StressApp{}", idx)
+            } else {
+                "SameTargetApp".to_string()
+            };
+            let zip_path = pkg_dir.join(format!("pkg_{}.zip", idx));
+            let file = File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file(format!("{}.exe", name), opts).unwrap();
+            zw.write_all(format!("MZ_PAYLOAD_{}", idx).as_bytes())
+                .unwrap();
+            zw.start_file("data/config.txt", opts).unwrap();
+            zw.write_all(format!("DATA_{}", idx).as_bytes()).unwrap();
+            zw.finish().unwrap();
+
+            items.push(AppItem {
+                rel_path: format!("pkg_{}.zip", idx),
+                full_path: zip_path,
+                name,
+                version: Some("1.0.0".to_string()),
+                category: "压测".to_string(),
+                kind: InstallerKind::ZipPortable,
+                size_bytes: 512,
+                silent_args: String::new(),
+                installed_locally: false,
+                installed_version: None,
+                installed_source: None,
+                install_relation: crate::model::InstallRelation::NotInstalled,
+                selected: true,
+                status: InstallStatus::Pending,
+            });
+        }
+
+        let log_path = root.join("stress.log");
+        let handle = start_install_queue(
+            items,
+            dst_dir.display().to_string(),
+            true,
+            false,
+            4,
+            log_path,
+        );
+
+        let mut finished = None;
+        while let Ok(ev) = handle.rx.recv() {
+            if let WorkerEvent::Finished {
+                success,
+                failed,
+                skipped,
+                ..
+            } = ev
+            {
+                finished = Some((success, failed, skipped));
+                break;
+            }
+        }
+        assert_eq!(finished, Some((8, 0, 0)), "4 线程并发解压 8 个包应全部成功");
+        for idx in 0..6 {
+            let exe = dst_dir
+                .join(format!("StressApp{}", idx))
+                .join(format!("StressApp{}.exe", idx));
+            assert!(exe.is_file(), "独立并发包 {} 应完整落盘", idx);
+        }
+        let same_exe = dst_dir.join("SameTargetApp").join("SameTargetApp.exe");
+        assert!(same_exe.is_file(), "同目录互斥锁应确保最终目录完整不损坏");
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
